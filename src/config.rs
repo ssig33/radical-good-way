@@ -50,7 +50,7 @@ pub fn dir() -> PathBuf {
 
 fn parse_color(s: &str) -> Option<[f32; 4]> {
     let h = s.strip_prefix('#')?;
-    if h.len() != 6 {
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let v = u32::from_str_radix(h, 16).ok()?;
@@ -103,6 +103,12 @@ fn parse_families(s: &str) -> Vec<String> {
 
 impl Config {
     pub fn load() -> Config {
+        let text = std::fs::read_to_string(dir().join("config")).unwrap_or_default();
+        Config::parse(&text)
+    }
+
+    /// Lines that cannot be used are reported and leave the setting as it was.
+    pub fn parse(text: &str) -> Config {
         let mut cfg = Config {
             scale: None,
             font: "sans-serif".into(),
@@ -112,26 +118,152 @@ impl Config {
             monospace: Vec::new(),
             binds: Vec::new(),
         };
-        let Ok(text) = std::fs::read_to_string(dir().join("config")) else {
-            return cfg;
-        };
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim(), v.trim());
-            match k {
-                "scale" => cfg.scale = v.parse().ok().filter(|s: &f64| *s > 0.0),
-                "font" if !v.is_empty() => cfg.font = v.to_string(),
-                "active_color" if parse_color(v).is_some() => cfg.active_color = parse_color(v).unwrap(),
-                "sans-serif" => cfg.sans_serif = parse_families(v),
-                "serif" => cfg.serif = parse_families(v),
-                "monospace" => cfg.monospace = parse_families(v),
-                "bind" if parse_bind(v).is_some() => cfg.binds.extend(parse_bind(v)),
-                _ => eprintln!("radical-good-way: ignoring config line: {line}"),
+            let applied = match line.split_once('=') {
+                Some((k, v)) => cfg.apply(k.trim(), v.trim()),
+                None => false,
+            };
+            if !applied {
+                eprintln!("radical-good-way: ignoring config line: {line}");
             }
         }
         cfg
+    }
+
+    fn apply(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "scale" => match v.parse::<f64>() {
+                Ok(s) if s.is_finite() && s > 0.0 => self.scale = Some(s),
+                _ => return false,
+            },
+            "font" if !v.is_empty() => self.font = v.to_string(),
+            "active_color" => match parse_color(v) {
+                Some(c) => self.active_color = c,
+                None => return false,
+            },
+            "sans-serif" => self.sans_serif = parse_families(v),
+            "serif" => self.serif = parse_families(v),
+            "monospace" => self.monospace = parse_families(v),
+            "bind" => match parse_bind(v) {
+                Some(b) => self.binds.push(b),
+                None => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOGO: u32 = wlr_keyboard_modifier_WLR_MODIFIER_LOGO;
+    const SHIFT: u32 = wlr_keyboard_modifier_WLR_MODIFIER_SHIFT;
+    const CTRL: u32 = wlr_keyboard_modifier_WLR_MODIFIER_CTRL;
+    const ALT: u32 = wlr_keyboard_modifier_WLR_MODIFIER_ALT;
+
+    #[test]
+    fn empty_config_has_no_programs_or_fonts() {
+        let c = Config::parse("");
+        assert_eq!(c.scale, None);
+        assert_eq!(c.font, "sans-serif");
+        assert!(c.binds.is_empty());
+        assert!(c.sans_serif.is_empty() && c.serif.is_empty() && c.monospace.is_empty());
+    }
+
+    #[test]
+    fn reads_every_setting() {
+        let c = Config::parse(
+            "# comment\n\n  scale = 1.5\nfont = Noto Sans\nactive_color = #ff8000\n\
+             sans-serif = A, B\nserif = C\nmonospace = D\nbind = Super+Return foot\n",
+        );
+        assert_eq!(c.scale, Some(1.5));
+        assert_eq!(c.font, "Noto Sans");
+        assert_eq!(c.active_color, [1.0, 128.0 / 255.0, 0.0, 1.0]);
+        assert_eq!(c.sans_serif, ["A", "B"]);
+        assert_eq!(c.serif, ["C"]);
+        assert_eq!(c.monospace, ["D"]);
+        assert_eq!(c.binds.len(), 1);
+        assert_eq!(c.binds[0].sym, XKB_KEY_Return);
+    }
+
+    #[test]
+    fn bad_values_keep_the_previous_setting() {
+        let c = Config::parse(
+            "scale = 2\nscale = abc\nscale = 0\nscale = -1\nscale = inf\nscale = NaN\n\
+             active_color = #123456\nactive_color = red\nfont = X\nfont =\n",
+        );
+        assert_eq!(c.scale, Some(2.0));
+        assert_eq!(c.active_color, parse_color("#123456").unwrap());
+        assert_eq!(c.font, "X");
+    }
+
+    #[test]
+    fn lines_without_equals_and_unknown_keys_are_skipped() {
+        let c = Config::parse("scale 2\nbind\nwallpaper = x.png\nfont = Y\n");
+        assert_eq!(c.scale, None);
+        assert!(c.binds.is_empty());
+        assert_eq!(c.font, "Y");
+    }
+
+    #[test]
+    fn binds_accumulate_in_order() {
+        let c = Config::parse("bind = Super+a one\nbind = nosuchkey two\nbind = Super+b three\n");
+        let cmds: Vec<&str> = c.binds.iter().map(|b| b.cmd.as_str()).collect();
+        assert_eq!(cmds, ["one", "three"]);
+    }
+
+    #[test]
+    fn color() {
+        assert_eq!(parse_color("#000000"), Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(parse_color("#FFffFF"), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(parse_color("ffffff"), None);
+        assert_eq!(parse_color("#fff"), None);
+        assert_eq!(parse_color("#gggggg"), None);
+        assert_eq!(parse_color("#+fffff"), None);
+    }
+
+    #[test]
+    fn bind_modifiers_and_key() {
+        let b = parse_bind("Super+Shift+s grim -g \"$(slurp)\"").unwrap();
+        assert_eq!(b.mods, LOGO | SHIFT);
+        assert_eq!(b.sym, XKB_KEY_s);
+        assert_eq!(b.cmd, "grim -g \"$(slurp)\"");
+
+        let b = parse_bind("ctrl+ALT+Delete   cmd  ").unwrap();
+        assert_eq!(b.mods, CTRL | ALT);
+        assert_eq!(b.sym, XKB_KEY_Delete);
+        assert_eq!(b.cmd, "cmd");
+
+        let b = parse_bind("XF86AudioMute wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle").unwrap();
+        assert_eq!(b.mods, 0);
+        assert_eq!(b.sym, XKB_KEY_XF86AudioMute);
+    }
+
+    #[test]
+    fn bind_letters_are_lower_case() {
+        assert_eq!(parse_bind("Super+S x").unwrap().sym, XKB_KEY_s);
+        assert_eq!(lower(XKB_KEY_S), XKB_KEY_s);
+        assert_eq!(lower(XKB_KEY_s), XKB_KEY_s);
+        assert_eq!(lower(XKB_KEY_1), XKB_KEY_1);
+    }
+
+    #[test]
+    fn bad_binds() {
+        assert!(parse_bind("Super+Return").is_none());
+        assert!(parse_bind("Super+Return   ").is_none());
+        assert!(parse_bind("Hyper+Return foot").is_none());
+        assert!(parse_bind("Super+NoSuchKey foot").is_none());
+        assert!(parse_bind("Super+ foot").is_none());
+    }
+
+    #[test]
+    fn families() {
+        assert_eq!(parse_families(" A B , C,, "), ["A B", "C"]);
+        assert!(parse_families("").is_empty());
     }
 }

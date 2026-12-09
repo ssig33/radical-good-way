@@ -72,3 +72,31 @@ pub fn remove() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_families_come_first_and_the_rest_is_included() {
+        let x = generate(
+            &Config::parse("sans-serif = A, B\nmonospace = M\n"),
+            "/etc/fonts/fonts.conf",
+        );
+        let sans = "<alias binding=\"strong\"><family>sans-serif</family><prefer><family>A</family><family>B</family></prefer></alias>";
+        let ui = "<alias binding=\"strong\"><family>system-ui</family><prefer><family>A</family><family>B</family></prefer></alias>";
+        let mono = "<alias binding=\"strong\"><family>monospace</family><prefer><family>M</family></prefer></alias>";
+        let include = "<include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>";
+        assert!(x.contains(sans) && x.contains(ui) && x.contains(mono));
+        assert!(!x.contains("<family>serif</family>"));
+        assert!(x.find(sans).unwrap() < x.find(include).unwrap());
+        assert!(x.trim_end().ends_with("</fontconfig>"));
+    }
+
+    #[test]
+    fn names_are_escaped() {
+        let x = generate(&Config::parse("serif = A&B <C>\n"), "/tmp/a&b.conf");
+        assert!(x.contains("<family>A&amp;B &lt;C&gt;</family>"));
+        assert!(x.contains(">/tmp/a&amp;b.conf</include>"));
+    }
+}
