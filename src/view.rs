@@ -1,23 +1,29 @@
-//! Windows. Every normal window fills the usable area of its output (or half
-//! of it, or the whole output when fullscreen). Dialogs and fixed-size windows
-//! float centered at their own size. Nothing moves except on request, and
-//! nothing animates.
+//! Windows, stacked like on any ordinary desktop: each window has a title bar
+//! with minimize / maximize / close buttons and a thin border, can be moved
+//! by its title bar and resized by its edges, and the clicked window comes to
+//! the front. Windows that draw their own decorations get none from us.
+//! Nothing animates.
 
+use crate::deco::{self, BORDER, Button, TITLE_H, TitleState};
 use crate::ffi::*;
 use crate::listener::Listeners;
 use crate::{T_FULLSCREEN, T_UNMANAGED, T_WINDOWS, Tag, cstr, input, layer, output, perf, srv};
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
 
-const BORDER: i32 = 2;
-const INACTIVE: [f32; 4] = [0.30, 0.30, 0.30, 1.0];
+/// Invisible margin outside a window's frame where its edges can be grabbed.
+const RESIZE_MARGIN: i32 = 6;
+/// Corner grab zones extend this far along the edges.
+const CORNER: i32 = 16;
+const MIN_W: i32 = 120;
+const MIN_H: i32 = 60;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Normal,
     Max,
     Left,
     Right,
-    Float,
     Full,
 }
 
@@ -26,23 +32,44 @@ pub enum Shell {
     X11(*mut wlr_xwayland_surface),
 }
 
+/// Part of a window frame under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    None,
+    Title,
+    Button(Button),
+    /// `wlr_edges` bits.
+    Edge(u32),
+}
+
 #[repr(C)]
 pub struct View {
     tag: Tag,
     pub shell: Shell,
-    /// Container: positioned at the top-left of the window content.
+    /// Container, positioned at the top-left corner of the window content.
     tree: *mut wlr_scene_tree,
     border: [*mut wlr_scene_rect; 4],
+    title: *mut wlr_scene_buffer,
+    title_state: Option<TitleState>,
     pub mode: Mode,
     /// Mode to return to when leaving fullscreen.
     restore: Mode,
+    /// Content box while in `Mode::Normal`.
+    geom: wlr_box,
+    /// Content box as last laid out.
+    shown: wlr_box,
+    /// Edges being dragged during an interactive resize.
+    resize_edges: u32,
+    minimized: bool,
+    hover: Option<Button>,
     pub output: *mut output::Output,
     mapped: bool,
     /// Override-redirect X11 window (menus, tooltips): not managed at all.
     unmanaged: bool,
     foreign: *mut wlr_foreign_toplevel_handle_v1,
     foreign_output: *mut wlr_output,
-    deco: *mut wlr_xdg_toplevel_decoration_v1,
+    xdg_deco: *mut wlr_xdg_toplevel_decoration_v1,
+    xdg_ssd: bool,
     ls: Listeners,
     surface_ls: Listeners,
     foreign_ls: Listeners,
@@ -56,14 +83,22 @@ impl View {
             shell,
             tree: null_mut(),
             border: [null_mut(); 4],
-            mode: Mode::Max,
-            restore: Mode::Max,
+            title: null_mut(),
+            title_state: None,
+            mode: Mode::Normal,
+            restore: Mode::Normal,
+            geom: wlr_box::default(),
+            shown: wlr_box::default(),
+            resize_edges: 0,
+            minimized: false,
+            hover: None,
             output: null_mut(),
             mapped: false,
             unmanaged: false,
             foreign: null_mut(),
             foreign_output: null_mut(),
-            deco: null_mut(),
+            xdg_deco: null_mut(),
+            xdg_ssd: false,
             ls: Listeners::default(),
             surface_ls: Listeners::default(),
             foreign_ls: Listeners::default(),
@@ -71,6 +106,9 @@ impl View {
         }))
     }
 }
+
+/// Surfaces that asked for server-side decorations through the older KDE protocol (GTK 3).
+static mut KDE_SSD: Vec<*mut wlr_surface> = Vec::new();
 
 pub fn surface(v: *mut View) -> *mut wlr_surface {
     unsafe {
@@ -90,8 +128,32 @@ fn title(v: *mut View) -> (String, String) {
     }
 }
 
-/// Size the client would like when floating.
-fn natural_size(v: *mut View) -> (i32, i32) {
+/// Whether we draw the frame.
+fn ssd(v: *mut View) -> bool {
+    unsafe {
+        match (*v).shell {
+            #[allow(static_mut_refs)]
+            Shell::Xdg(t) => (*v).xdg_ssd || KDE_SSD.contains(&(*(*t).base).surface),
+            Shell::X11(x) => (*x).decorations == 0,
+        }
+    }
+}
+
+/// Border and title bar thickness for the current mode.
+fn extents(v: *mut View) -> (i32, i32) {
+    unsafe {
+        if !ssd(v) || (*v).mode == Mode::Full {
+            (0, 0)
+        } else if (*v).mode == Mode::Max {
+            (0, TITLE_H)
+        } else {
+            (BORDER, TITLE_H)
+        }
+    }
+}
+
+/// The size the client last committed.
+fn committed_size(v: *mut View) -> (i32, i32) {
     unsafe {
         match (*v).shell {
             Shell::Xdg(t) => {
@@ -103,23 +165,93 @@ fn natural_size(v: *mut View) -> (i32, i32) {
     }
 }
 
+fn min_size(v: *mut View) -> (i32, i32) {
+    unsafe {
+        match (*v).shell {
+            Shell::Xdg(t) => ((*t).current.min_width.max(MIN_W), (*t).current.min_height.max(MIN_H)),
+            Shell::X11(x) => {
+                let h = (*x).size_hints;
+                if h.is_null() {
+                    (MIN_W, MIN_H)
+                } else {
+                    ((*h).min_width.max(MIN_W), (*h).min_height.max(MIN_H))
+                }
+            }
+        }
+    }
+}
+
+/// Ask the client for a content size (Normal mode).
+fn request_size(v: *mut View, w: i32, h: i32) {
+    unsafe {
+        match (*v).shell {
+            Shell::Xdg(t) => {
+                wlr_xdg_toplevel_set_size(t, w, h);
+            }
+            Shell::X11(x) => {
+                let g = (*v).geom;
+                wlr_xwayland_surface_configure(x, g.x as i16, g.y as i16, w as u16, h as u16);
+            }
+        }
+    }
+}
+
 fn create_tree(v: *mut View, content: impl FnOnce(*mut wlr_scene_tree)) {
     let s = srv();
     unsafe {
         let parent = s.trees[if (*v).unmanaged { T_UNMANAGED } else { T_WINDOWS }];
         let tree = wlr_scene_tree_create(parent);
         (*tree).node.data = v as *mut c_void;
+        content(tree);
         if !(*v).unmanaged {
             for b in (*v).border.iter_mut() {
-                *b = wlr_scene_rect_create(tree, 0, 0, INACTIVE.as_ptr());
+                *b = wlr_scene_rect_create(tree, 0, 0, deco::INACTIVE_BORDER.as_ptr());
             }
+            (*v).title = wlr_scene_buffer_create(tree, null_mut());
         }
-        content(tree);
         (*v).tree = tree;
+        (*v).title_state = None;
     }
 }
 
-/// Put the window where its mode says and tell the client its size.
+fn output_scale(v: *mut View) -> f64 {
+    unsafe {
+        let o = (*v).output;
+        if o.is_null() { 1.0 } else { (*(*o).wlr).scale as f64 }
+    }
+}
+
+/// Re-render the title bar if anything it shows changed.
+fn refresh_title(v: *mut View) {
+    unsafe {
+        if (*v).title.is_null() || !(*v).mapped {
+            return;
+        }
+        let (_, t) = extents(v);
+        if t == 0 {
+            return;
+        }
+        let s = srv();
+        let st = TitleState {
+            title: title(v).0,
+            width: (*v).shown.width,
+            scale: output_scale(v),
+            active: s.focused == v,
+            maximized: (*v).mode == Mode::Max,
+            hover: (*v).hover,
+        };
+        if (*v).title_state.as_ref() == Some(&st) {
+            return;
+        }
+        let buf = deco::render(&st, &s.cfg.font, s.cfg.active_color);
+        wlr_scene_buffer_set_buffer((*v).title, buf);
+        wlr_buffer_drop(buf);
+        wlr_scene_buffer_set_dest_size((*v).title, st.width, TITLE_H);
+        (*v).title_state = Some(st);
+    }
+}
+
+/// Lay the window out according to its mode and tell the client its size.
 pub fn place(v: *mut View) {
     let _t = perf::span("view.place");
     unsafe {
@@ -127,36 +259,48 @@ pub fn place(v: *mut View) {
             return;
         }
         let o = &*(*v).output;
+        let (b, t) = extents(v);
+        let shrink = |a: wlr_box| wlr_box {
+            x: a.x + b,
+            y: a.y + b + t,
+            width: (a.width - 2 * b).max(1),
+            height: (a.height - 2 * b - t).max(1),
+        };
         let u = o.usable;
-        let b = if (*v).mode == Mode::Full { 0 } else { BORDER };
-        let area = match (*v).mode {
-            Mode::Full => o.full,
-            Mode::Max => u,
-            Mode::Left => wlr_box {
-                width: u.width / 2,
-                ..u
-            },
-            Mode::Right => wlr_box {
-                x: u.x + u.width / 2,
-                width: u.width - u.width / 2,
-                ..u
-            },
-            Mode::Float => {
-                let (w, h) = natural_size(v);
-                let (w, h) = ((w + 2 * b).min(u.width), (h + 2 * b).min(u.height));
+        let c = match (*v).mode {
+            Mode::Normal => {
+                let (cw, ch) = committed_size(v);
+                let g = (*v).geom;
+                let (w, h) = (if cw > 0 { cw } else { g.width }, if ch > 0 { ch } else { g.height });
+                // While dragging the left or top edge, keep the opposite edge still.
+                let x = if (*v).resize_edges & wlr_edges_WLR_EDGE_LEFT != 0 {
+                    g.x + g.width - w
+                } else {
+                    g.x
+                };
+                let y = if (*v).resize_edges & wlr_edges_WLR_EDGE_TOP != 0 {
+                    g.y + g.height - h
+                } else {
+                    g.y
+                };
                 wlr_box {
-                    x: u.x + (u.width - w) / 2,
-                    y: u.y + (u.height - h) / 2,
+                    x,
+                    y,
                     width: w,
                     height: h,
                 }
             }
-        };
-        let inner = wlr_box {
-            x: area.x + b,
-            y: area.y + b,
-            width: (area.width - 2 * b).max(1),
-            height: (area.height - 2 * b).max(1),
+            Mode::Full => o.full,
+            Mode::Max => shrink(u),
+            Mode::Left => shrink(wlr_box {
+                width: u.width / 2,
+                ..u
+            }),
+            Mode::Right => shrink(wlr_box {
+                x: u.x + u.width / 2,
+                width: u.width - u.width / 2,
+                ..u
+            }),
         };
 
         let s = srv();
@@ -168,59 +312,76 @@ pub fn place(v: *mut View) {
         if (*(*v).tree).node.parent != parent {
             wlr_scene_node_reparent(&mut (*(*v).tree).node, parent);
         }
-        wlr_scene_node_set_position(&mut (*(*v).tree).node, inner.x, inner.y);
-        let (w, h) = (inner.width, inner.height);
+        wlr_scene_node_set_position(&mut (*(*v).tree).node, c.x, c.y);
+        (*v).shown = c;
+
+        let (w, h) = (c.width, c.height);
         let rects = [
-            (-b, -b, w + 2 * b, b),
+            (-b, -t - b, w + 2 * b, b),
             (-b, h, w + 2 * b, b),
-            (-b, 0, b, h),
-            (w, 0, b, h),
+            (-b, -t, b, h + t),
+            (w, -t, b, h + t),
         ];
         for (r, (x, y, rw, rh)) in (*v).border.iter().zip(rects) {
             wlr_scene_node_set_enabled(&mut (**r).node, b > 0);
             wlr_scene_node_set_position(&mut (**r).node, x, y);
             wlr_scene_rect_set_size(*r, rw, rh);
         }
+        wlr_scene_node_set_enabled(&mut (*(*v).title).node, t > 0);
+        wlr_scene_node_set_position(&mut (*(*v).title).node, 0, -t);
+        refresh_title(v);
 
+        let max = (*v).mode == Mode::Max;
         match (*v).shell {
-            Shell::Xdg(t) => {
-                if (*v).mode != Mode::Float {
-                    wlr_xdg_toplevel_set_size(t, w, h);
+            Shell::Xdg(tl) => {
+                if (*v).mode != Mode::Normal {
+                    wlr_xdg_toplevel_set_size(tl, w, h);
                 }
                 let edges = match (*v).mode {
                     Mode::Max | Mode::Full => 15,
                     Mode::Left => wlr_edges_WLR_EDGE_TOP | wlr_edges_WLR_EDGE_BOTTOM | wlr_edges_WLR_EDGE_LEFT,
                     Mode::Right => wlr_edges_WLR_EDGE_TOP | wlr_edges_WLR_EDGE_BOTTOM | wlr_edges_WLR_EDGE_RIGHT,
-                    Mode::Float => 0,
+                    Mode::Normal => 0,
                 };
-                wlr_xdg_toplevel_set_tiled(t, edges);
-                wlr_xdg_toplevel_set_maximized(t, (*v).mode == Mode::Max);
-                wlr_xdg_toplevel_set_fullscreen(t, (*v).mode == Mode::Full);
+                wlr_xdg_toplevel_set_tiled(tl, edges);
+                wlr_xdg_toplevel_set_maximized(tl, max);
+                wlr_xdg_toplevel_set_fullscreen(tl, (*v).mode == Mode::Full);
             }
             Shell::X11(x) => {
-                wlr_xwayland_surface_configure(x, inner.x as i16, inner.y as i16, w as u16, h as u16);
+                if (*v).mode != Mode::Normal || (*x).x as i32 != c.x || (*x).y as i32 != c.y {
+                    wlr_xwayland_surface_configure(x, c.x as i16, c.y as i16, w as u16, h as u16);
+                }
+                wlr_xwayland_surface_set_maximized(x, max, max);
                 wlr_xwayland_surface_set_fullscreen(x, (*v).mode == Mode::Full);
             }
         }
 
-        if !(*v).foreign.is_null() && (*v).foreign_output != o.wlr {
-            if !(*v).foreign_output.is_null() {
-                wlr_foreign_toplevel_handle_v1_output_leave((*v).foreign, (*v).foreign_output);
+        if !(*v).foreign.is_null() {
+            wlr_foreign_toplevel_handle_v1_set_maximized((*v).foreign, max);
+            wlr_foreign_toplevel_handle_v1_set_fullscreen((*v).foreign, (*v).mode == Mode::Full);
+            if (*v).foreign_output != o.wlr {
+                if !(*v).foreign_output.is_null() {
+                    wlr_foreign_toplevel_handle_v1_output_leave((*v).foreign, (*v).foreign_output);
+                }
+                wlr_foreign_toplevel_handle_v1_output_enter((*v).foreign, o.wlr);
+                (*v).foreign_output = o.wlr;
             }
-            wlr_foreign_toplevel_handle_v1_output_enter((*v).foreign, o.wlr);
-            (*v).foreign_output = o.wlr;
         }
     }
 }
 
 pub fn set_mode(v: *mut View, mode: Mode) {
     unsafe {
-        if mode == Mode::Full && (*v).mode != Mode::Full {
-            (*v).restore = (*v).mode;
+        let old = (*v).mode;
+        if mode == old {
+            return;
+        }
+        if mode == Mode::Full {
+            (*v).restore = old;
         }
         (*v).mode = mode;
-        if !(*v).foreign.is_null() {
-            wlr_foreign_toplevel_handle_v1_set_fullscreen((*v).foreign, mode == Mode::Full);
+        if mode == Mode::Normal {
+            request_size(v, (*v).geom.width, (*v).geom.height);
         }
     }
     place(v);
@@ -237,12 +398,68 @@ pub fn toggle_fullscreen(v: *mut View) {
     set_mode(v, m);
 }
 
+pub fn toggle_maximize(v: *mut View) {
+    let m = unsafe {
+        if (*v).mode == Mode::Max {
+            Mode::Normal
+        } else {
+            Mode::Max
+        }
+    };
+    set_mode(v, m);
+}
+
+/// Super+Down: restore a maximized or snapped window, minimize a normal one.
+pub fn restore_or_minimize(v: *mut View) {
+    if unsafe { (*v).mode } == Mode::Normal {
+        minimize(v, true);
+    } else {
+        set_mode(v, Mode::Normal);
+    }
+}
+
 pub fn close(v: *mut View) {
     unsafe {
         match (*v).shell {
             Shell::Xdg(t) => wlr_xdg_toplevel_send_close(t),
             Shell::X11(x) => wlr_xwayland_surface_close(x),
         }
+    }
+}
+
+pub fn minimize(v: *mut View, on: bool) {
+    let s = srv();
+    unsafe {
+        if (*v).minimized == on || !(*v).mapped {
+            return;
+        }
+        (*v).minimized = on;
+        wlr_scene_node_set_enabled(&mut (*(*v).tree).node, !on);
+        if !(*v).foreign.is_null() {
+            wlr_foreign_toplevel_handle_v1_set_minimized((*v).foreign, on);
+        }
+        if let Shell::X11(x) = (*v).shell {
+            wlr_xwayland_surface_set_minimized(x, on);
+        }
+        if on && s.focused == v {
+            set_active(v, false);
+            s.focused = null_mut();
+            focus_next();
+        }
+    }
+    input::refresh_pointer();
+}
+
+/// Give focus to the most recent window that is not minimized.
+fn focus_next() {
+    let s = srv();
+    match s.views.iter().copied().find(|&v| unsafe { !(*v).minimized }) {
+        Some(v) => focus(v),
+        None => unsafe {
+            if s.focused_layer.is_null() {
+                wlr_seat_keyboard_notify_clear_focus(s.seat);
+            }
+        },
     }
 }
 
@@ -260,7 +477,7 @@ fn set_active(v: *mut View, on: bool) {
                 }
             }
         }
-        let color = if on { s.cfg.active_color } else { INACTIVE };
+        let color = if on { s.cfg.active_color } else { deco::INACTIVE_BORDER };
         for r in (*v).border {
             if !r.is_null() {
                 wlr_scene_rect_set_color(r, color.as_ptr());
@@ -270,6 +487,7 @@ fn set_active(v: *mut View, on: bool) {
             wlr_foreign_toplevel_handle_v1_set_activated((*v).foreign, on);
         }
     }
+    refresh_title(v);
 }
 
 /// Raise `v`, make it the active window and give it the keyboard.
@@ -280,11 +498,15 @@ pub fn focus(v: *mut View) {
         if !(*v).mapped {
             return;
         }
+        if (*v).minimized {
+            minimize(v, false);
+        }
         if s.focused != v {
-            if !s.focused.is_null() {
-                set_active(s.focused, false);
-            }
+            let prev = s.focused;
             s.focused = v;
+            if !prev.is_null() {
+                set_active(prev, false);
+            }
             set_active(v, true);
         }
         s.views.retain(|&x| x != v);
@@ -305,20 +527,277 @@ pub fn cycle() {
     }
 }
 
-fn map(v: *mut View) {
+pub fn set_hover(v: *mut View, b: Option<Button>) {
+    unsafe {
+        if (*v).hover != b {
+            (*v).hover = b;
+            refresh_title(v);
+        }
+    }
+}
+
+/// Which part of `v`'s frame is at a layout point.
+pub fn region(v: *mut View, lx: f64, ly: f64) -> Region {
+    unsafe {
+        let (b, t) = extents(v);
+        if t == 0 || (*v).minimized {
+            return Region::None;
+        }
+        let c = (*v).shown;
+        let (x, y) = (lx.floor() as i32, ly.floor() as i32);
+        let m = RESIZE_MARGIN + b;
+        if x < c.x - m || x >= c.x + c.width + m || y < c.y - t - m || y >= c.y + c.height + m {
+            return Region::None;
+        }
+        if (*v).mode == Mode::Normal {
+            let mut e = 0;
+            if x < c.x {
+                e |= wlr_edges_WLR_EDGE_LEFT;
+            }
+            if x >= c.x + c.width {
+                e |= wlr_edges_WLR_EDGE_RIGHT;
+            }
+            if y < c.y - t + 4 {
+                e |= wlr_edges_WLR_EDGE_TOP;
+            }
+            if y >= c.y + c.height {
+                e |= wlr_edges_WLR_EDGE_BOTTOM;
+            }
+            if e & (wlr_edges_WLR_EDGE_LEFT | wlr_edges_WLR_EDGE_RIGHT) != 0 {
+                if y < c.y - t + CORNER {
+                    e |= wlr_edges_WLR_EDGE_TOP;
+                }
+                if y >= c.y + c.height - CORNER {
+                    e |= wlr_edges_WLR_EDGE_BOTTOM;
+                }
+            }
+            if e & (wlr_edges_WLR_EDGE_TOP | wlr_edges_WLR_EDGE_BOTTOM) != 0 {
+                if x < c.x + CORNER {
+                    e |= wlr_edges_WLR_EDGE_LEFT;
+                }
+                if x >= c.x + c.width - CORNER {
+                    e |= wlr_edges_WLR_EDGE_RIGHT;
+                }
+            }
+            if e != 0 {
+                // A click on the top few pixels of a button still hits the button.
+                let on_button = y >= c.y - t && deco::button_at(x - c.x, c.width).is_some();
+                if !(e == wlr_edges_WLR_EDGE_TOP && on_button) {
+                    return Region::Edge(e);
+                }
+            }
+        }
+        if y >= c.y - t && y < c.y && x >= c.x && x < c.x + c.width {
+            return match deco::button_at(x - c.x, c.width) {
+                Some(btn) => Region::Button(btn),
+                None => Region::Title,
+            };
+        }
+        Region::None
+    }
+}
+
+/// The topmost window whose frame (including the invisible resize margin) is at a point.
+pub fn frame_at(lx: f64, ly: f64) -> Option<(*mut View, Region)> {
+    for &v in &srv().views {
+        let r = region(v, lx, ly);
+        if r != Region::None {
+            return Some((v, r));
+        }
+    }
+    None
+}
+
+/// For Super+right-drag: the edges nearest to the pointer.
+pub fn nearest_edges(v: *mut View, lx: f64, ly: f64) -> u32 {
+    unsafe {
+        let c = (*v).shown;
+        let h = if (lx as i32) < c.x + c.width / 2 {
+            wlr_edges_WLR_EDGE_LEFT
+        } else {
+            wlr_edges_WLR_EDGE_RIGHT
+        };
+        let vert = if (ly as i32) < c.y + c.height / 2 {
+            wlr_edges_WLR_EDGE_TOP
+        } else {
+            wlr_edges_WLR_EDGE_BOTTOM
+        };
+        h | vert
+    }
+}
+
+pub fn press_button(v: *mut View, b: Button) {
+    match b {
+        Button::Minimize => minimize(v, true),
+        Button::Maximize => toggle_maximize(v),
+        Button::Close => close(v),
+    }
+}
+
+// ---------------------------------------------------------------- move / resize
+
+pub struct Grab {
+    view: *mut View,
+    /// 0 for a move, otherwise the edges being dragged.
+    edges: u32,
+    cx: f64,
+    cy: f64,
+    start: wlr_box,
+    /// A move of a maximized window starts only once the pointer really moves.
+    armed: bool,
+}
+
+pub fn start_grab(v: *mut View, edges: u32) {
+    let s = srv();
+    unsafe {
+        if (*v).mode == Mode::Full || (edges != 0 && (*v).mode != Mode::Normal) {
+            return;
+        }
+        if edges != 0 {
+            (*v).resize_edges = edges;
+            (*v).geom = (*v).shown;
+            if let Shell::Xdg(t) = (*v).shell {
+                wlr_xdg_toplevel_set_resizing(t, true);
+            }
+        }
+        s.grab = Some(Grab {
+            view: v,
+            edges,
+            cx: (*s.cursor).x,
+            cy: (*s.cursor).y,
+            start: (*v).geom,
+            armed: (*v).mode != Mode::Normal,
+        });
+    }
+}
+
+pub fn grab_motion() {
+    let s = srv();
+    let Some(g) = s.grab.as_mut() else { return };
+    let v = g.view;
+    unsafe {
+        let (cx, cy) = ((*s.cursor).x, (*s.cursor).y);
+        let (dx, dy) = ((cx - g.cx) as i32, (cy - g.cy) as i32);
+        if g.edges == 0 {
+            if g.armed {
+                if dx.abs() < 4 && dy.abs() < 4 {
+                    return;
+                }
+                // Dragging a maximized window's title bar restores it under the pointer.
+                g.armed = false;
+                let w = (*v).geom.width;
+                (*v).geom.x = cx as i32 - w / 2;
+                (*v).geom.y = cy as i32 + TITLE_H / 2;
+                g.start = (*v).geom;
+                g.cx = cx;
+                g.cy = cy;
+                set_mode(v, Mode::Normal);
+                return;
+            }
+            (*v).geom.x = g.start.x + dx;
+            (*v).geom.y = g.start.y + dy;
+            place(v);
+            return;
+        }
+        let (min_w, min_h) = min_size(v);
+        let mut b = g.start;
+        if g.edges & wlr_edges_WLR_EDGE_LEFT != 0 {
+            let w = (g.start.width - dx).max(min_w);
+            b.x = g.start.x + g.start.width - w;
+            b.width = w;
+        }
+        if g.edges & wlr_edges_WLR_EDGE_RIGHT != 0 {
+            b.width = (g.start.width + dx).max(min_w);
+        }
+        if g.edges & wlr_edges_WLR_EDGE_TOP != 0 {
+            let h = (g.start.height - dy).max(min_h);
+            b.y = g.start.y + g.start.height - h;
+            b.height = h;
+        }
+        if g.edges & wlr_edges_WLR_EDGE_BOTTOM != 0 {
+            b.height = (g.start.height + dy).max(min_h);
+        }
+        (*v).geom = b;
+        request_size(v, b.width, b.height);
+        place(v);
+    }
+}
+
+pub fn end_grab() {
+    let s = srv();
+    let Some(g) = s.grab.take() else { return };
+    let v = g.view;
+    unsafe {
+        if g.edges != 0 {
+            if let Shell::Xdg(t) = (*v).shell {
+                wlr_xdg_toplevel_set_resizing(t, false);
+            }
+            (*v).resize_edges = 0;
+            (*v).geom = (*v).shown;
+            place(v);
+        }
+    }
+}
+
+fn cancel_grab_of(v: *mut View) {
+    let s = srv();
+    if s.grab.as_ref().is_some_and(|g| g.view == v) {
+        s.grab = None;
+    }
+}
+
+// ---------------------------------------------------------------- map / unmap
+
+/// Initial position and size of a normal window: centered on its parent or its
+/// output, and shrunk to fit the usable area.
+fn initial_geom(v: *mut View, parent: *mut View) {
+    unsafe {
+        let o = &*(*v).output;
+        let u = o.usable;
+        let (b, t) = extents(v);
+        // A window that starts maximized restores to two thirds of the screen.
+        let (cw, ch) = if (*v).mode == Mode::Normal {
+            committed_size(v)
+        } else {
+            (u.width * 2 / 3, u.height * 2 / 3)
+        };
+        let (mut w, mut h) = (if cw > 0 { cw } else { 800 }, if ch > 0 { ch } else { 600 });
+        let (fit_w, fit_h) = (u.width - 2 * b, u.height - 2 * b - t);
+        let resized = w > fit_w || h > fit_h;
+        w = w.min(fit_w).max(1);
+        h = h.min(fit_h).max(1);
+        let area = if !parent.is_null() && (*parent).mapped {
+            (*parent).shown
+        } else {
+            u
+        };
+        let mut x = area.x + (area.width - w) / 2;
+        let mut y = area.y + (area.height - h + t) / 2;
+        x = x.clamp(u.x + b, (u.x + u.width - w - b).max(u.x + b));
+        y = y.clamp(u.y + b + t, (u.y + u.height - h - b).max(u.y + b + t));
+        (*v).geom = wlr_box {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        if resized && (*v).mode == Mode::Normal {
+            request_size(v, w, h);
+        }
+    }
+}
+
+fn map(v: *mut View, parent: *mut View) {
     let _t = perf::span("view.map");
     let s = srv();
     unsafe {
         (*v).mapped = true;
-        // Some toolkits announce a fixed size only with their first buffer.
-        if let Shell::Xdg(t) = (*v).shell
-            && (*v).mode != Mode::Full
-            && wants_float(t)
-        {
-            (*v).mode = Mode::Float;
-        }
+        (*v).minimized = false;
         if (*v).output.is_null() {
             (*v).output = output::at_cursor();
+        }
+        if (*v).output.is_null() {
+            return;
         }
         if (*v).unmanaged {
             if let Shell::X11(x) = (*v).shell {
@@ -329,6 +808,7 @@ fn map(v: *mut View) {
             }
             return;
         }
+        initial_geom(v, parent);
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, true);
         s.views.insert(0, v);
 
@@ -336,23 +816,26 @@ fn map(v: *mut View) {
         (*v).foreign = f;
         (*v).foreign_output = null_mut();
         update_title(v);
-        wlr_foreign_toplevel_handle_v1_set_fullscreen(f, (*v).mode == Mode::Full);
         (*v).foreign_ls
             .add(&mut (*f).events.request_activate, move |_| focus(v));
         (*v).foreign_ls.add(&mut (*f).events.request_close, move |_| close(v));
+        (*v).foreign_ls.add(&mut (*f).events.request_minimize, move |data| {
+            let ev = data as *mut wlr_foreign_toplevel_handle_v1_minimized_event;
+            if (*ev).minimized {
+                minimize(v, true);
+            } else {
+                focus(v);
+            }
+        });
+        (*v).foreign_ls.add(&mut (*f).events.request_maximize, move |data| {
+            let ev = data as *mut wlr_foreign_toplevel_handle_v1_maximized_event;
+            set_mode(v, if (*ev).maximized { Mode::Max } else { Mode::Normal });
+        });
         (*v).foreign_ls.add(&mut (*f).events.request_fullscreen, move |data| {
             let ev = data as *mut wlr_foreign_toplevel_handle_v1_fullscreen_event;
-            let restore = (*v).restore;
-            set_mode(
-                v,
-                if (*ev).fullscreen {
-                    Mode::Full
-                } else if (*v).mode == Mode::Full {
-                    restore
-                } else {
-                    (*v).mode
-                },
-            );
+            if (*ev).fullscreen != ((*v).mode == Mode::Full) {
+                toggle_fullscreen(v);
+            }
         });
 
         place(v);
@@ -365,6 +848,7 @@ fn unmap(v: *mut View) {
     let s = srv();
     unsafe {
         (*v).mapped = false;
+        cancel_grab_of(v);
         if (*v).unmanaged {
             return;
         }
@@ -378,14 +862,7 @@ fn unmap(v: *mut View) {
         }
         if s.focused == v {
             s.focused = null_mut();
-            match s.views.first() {
-                Some(&next) => focus(next),
-                None => {
-                    if s.focused_layer.is_null() {
-                        wlr_seat_keyboard_notify_clear_focus(s.seat);
-                    }
-                }
-            }
+            focus_next();
         }
     }
     input::refresh_pointer();
@@ -393,6 +870,7 @@ fn unmap(v: *mut View) {
 
 fn update_title(v: *mut View) {
     unsafe {
+        refresh_title(v);
         if (*v).foreign.is_null() {
             return;
         }
@@ -406,6 +884,7 @@ fn update_title(v: *mut View) {
 
 fn destroy(v: *mut View) {
     unsafe {
+        cancel_grab_of(v);
         (*v).ls.unlink_all();
         (*v).surface_ls.unlink_all();
         (*v).foreign_ls.unlink_all();
@@ -419,21 +898,34 @@ fn destroy(v: *mut View) {
 
 // ---------------------------------------------------------------- xdg-shell
 
-fn wants_float(t: *mut wlr_xdg_toplevel) -> bool {
+/// Honor a client that asks to draw its own decorations; everyone else gets ours.
+fn set_deco_mode(v: *mut View, d: *mut wlr_xdg_toplevel_decoration_v1) {
     unsafe {
-        let c = &(*t).current;
-        !(*t).parent.is_null()
-            || (c.min_width > 0 && c.min_width == c.max_width && c.min_height > 0 && c.min_height == c.max_height)
+        if !(*(*(*d).toplevel).base).initialized {
+            return;
+        }
+        let csd =
+            (*d).requested_mode == wlr_xdg_toplevel_decoration_v1_mode_WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+        (*v).xdg_ssd = !csd;
+        wlr_xdg_toplevel_decoration_v1_set_mode(
+            d,
+            if csd {
+                wlr_xdg_toplevel_decoration_v1_mode_WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+            } else {
+                wlr_xdg_toplevel_decoration_v1_mode_WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+            },
+        );
+        place(v);
     }
 }
 
-fn set_server_side(d: *mut wlr_xdg_toplevel_decoration_v1) {
+fn xdg_parent(t: *mut wlr_xdg_toplevel) -> *mut View {
     unsafe {
-        if (*(*(*d).toplevel).base).initialized {
-            wlr_xdg_toplevel_decoration_v1_set_mode(
-                d,
-                wlr_xdg_toplevel_decoration_v1_mode_WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE,
-            );
+        let p = (*t).parent;
+        if p.is_null() {
+            null_mut()
+        } else {
+            (*(*p).base).data as *mut View
         }
     }
 }
@@ -456,19 +948,21 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
                 (*v).output = output::at_cursor();
                 (*v).mode = if (*t).requested.fullscreen {
                     Mode::Full
-                } else if wants_float(t) {
-                    Mode::Float
-                } else {
+                } else if (*t).requested.maximized {
                     Mode::Max
+                } else {
+                    Mode::Normal
                 };
                 wlr_xdg_toplevel_set_wm_capabilities(
                     t,
-                    wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN,
+                    wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
+                        | wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE
+                        | wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE,
                 );
-                if !(*v).deco.is_null() {
-                    set_server_side((*v).deco);
+                if !(*v).xdg_deco.is_null() {
+                    set_deco_mode(v, (*v).xdg_deco);
                 }
-                if (*v).mode == Mode::Float || (*v).output.is_null() {
+                if (*v).mode == Mode::Normal || (*v).output.is_null() {
                     wlr_xdg_surface_schedule_configure(base);
                 } else {
                     // Configure the final size before the first frame, so it is drawn once.
@@ -476,21 +970,19 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
                     place(v);
                     (*v).mapped = false;
                 }
-            } else if (*v).mapped && (*v).mode == Mode::Float {
-                // The right and bottom borders sit at the content's width and height.
+            } else if (*v).mapped && (*v).mode == Mode::Normal {
                 let g = (*base).geometry;
-                if (*(*v).border[3]).node.x != g.width || (*(*v).border[1]).node.y != g.height {
+                if g.width != (*v).shown.width || g.height != (*v).shown.height {
                     place(v);
                 }
             }
         });
-        (*v).ls.add(&mut (*surf).events.map, move |_| map(v));
+        (*v).ls.add(&mut (*surf).events.map, move |_| map(v, xdg_parent(t)));
         (*v).ls.add(&mut (*surf).events.unmap, move |_| unmap(v));
         (*v).ls.add(&mut (*t).events.destroy, move |_| destroy(v));
         (*v).ls.add(&mut (*t).events.request_fullscreen, move |_| {
             if (*v).mapped {
-                let want = (*t).requested.fullscreen;
-                if want != ((*v).mode == Mode::Full) {
+                if (*t).requested.fullscreen != ((*v).mode == Mode::Full) {
                     toggle_fullscreen(v);
                     return;
                 }
@@ -500,8 +992,32 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
             }
         });
         (*v).ls.add(&mut (*t).events.request_maximize, move |_| {
+            if (*v).mapped {
+                let want = if (*t).requested.maximized {
+                    Mode::Max
+                } else {
+                    Mode::Normal
+                };
+                if want != (*v).mode {
+                    set_mode(v, want);
+                    return;
+                }
+            }
             if (*base).initialized {
                 wlr_xdg_surface_schedule_configure(base);
+            }
+        });
+        (*v).ls
+            .add(&mut (*t).events.request_minimize, move |_| minimize(v, true));
+        (*v).ls.add(&mut (*t).events.request_move, move |_| {
+            if (*v).mapped && (*srv().seat).pointer_state.button_count > 0 {
+                start_grab(v, 0);
+            }
+        });
+        (*v).ls.add(&mut (*t).events.request_resize, move |data| {
+            let ev = data as *mut wlr_xdg_toplevel_resize_event;
+            if (*v).mapped && (*srv().seat).pointer_state.button_count > 0 {
+                start_grab(v, (*ev).edges);
             }
         });
         (*v).ls.add(&mut (*t).events.set_title, move |_| update_title(v));
@@ -560,20 +1076,6 @@ pub fn new_popup(popup: *mut wlr_xdg_popup, parent_tree: *mut wlr_scene_tree) {
 
 // ---------------------------------------------------------------- Xwayland
 
-fn x11_wants_float(x: *mut wlr_xwayland_surface) -> bool {
-    unsafe {
-        if !(*x).parent.is_null() || (*x).modal {
-            return true;
-        }
-        let h = (*x).size_hints;
-        !h.is_null()
-            && (*h).min_width > 0
-            && (*h).min_width == (*h).max_width
-            && (*h).min_height > 0
-            && (*h).min_height == (*h).max_height
-    }
-}
-
 fn new_x11_surface(x: *mut wlr_xwayland_surface) {
     unsafe {
         let v = View::new(Shell::X11(x));
@@ -586,21 +1088,30 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
                 });
                 (*v).mode = if (*x).fullscreen {
                     Mode::Full
-                } else if x11_wants_float(x) {
-                    Mode::Float
-                } else {
+                } else if (*x).maximized_horz && (*x).maximized_vert {
                     Mode::Max
+                } else {
+                    Mode::Normal
                 };
-                map(v);
+                let p = (*x).parent;
+                let parent = if p.is_null() {
+                    null_mut()
+                } else {
+                    (*p).data as *mut View
+                };
+                map(v, parent);
             });
             (*v).surface_ls.add(&mut (*surf).events.unmap, move |_| {
                 unmap(v);
                 if !(*v).tree.is_null() {
                     wlr_scene_node_destroy(&mut (*(*v).tree).node);
                     (*v).tree = null_mut();
+                    (*v).title = null_mut();
+                    (*v).border = [null_mut(); 4];
                 }
             });
         });
+        (*x).data = v as *mut c_void;
         (*v).ls.add(&mut (*x).events.dissociate, move |_| {
             (*v).surface_ls.unlink_all();
             (*v).surface_ls = Listeners::default();
@@ -610,6 +1121,11 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
             let ev = data as *mut wlr_xwayland_surface_configure_event;
             if !(*v).mapped || (*v).unmanaged {
                 wlr_xwayland_surface_configure(x, (*ev).x, (*ev).y, (*ev).width, (*ev).height);
+            } else if (*v).mode == Mode::Normal {
+                (*v).geom.width = (*ev).width as i32;
+                (*v).geom.height = (*ev).height as i32;
+                request_size(v, (*v).geom.width, (*v).geom.height);
+                place(v);
             } else {
                 place(v);
             }
@@ -617,8 +1133,11 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
         (*v).ls.add(&mut (*x).events.set_geometry, move |_| {
             if (*v).mapped && (*v).unmanaged {
                 wlr_scene_node_set_position(&mut (*(*v).tree).node, (*x).x as i32, (*x).y as i32);
+            } else if (*v).mapped && (*v).mode == Mode::Normal {
+                place(v);
             }
         });
+        (*v).ls.add(&mut (*x).events.set_decorations, move |_| place(v));
         (*v).ls.add(&mut (*x).events.request_activate, move |_| {
             if (*v).mapped && !(*v).unmanaged {
                 focus(v);
@@ -627,6 +1146,29 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
         (*v).ls.add(&mut (*x).events.request_fullscreen, move |_| {
             if (*v).mapped && !(*v).unmanaged && (*x).fullscreen != ((*v).mode == Mode::Full) {
                 toggle_fullscreen(v);
+            }
+        });
+        (*v).ls.add(&mut (*x).events.request_maximize, move |_| {
+            if (*v).mapped && !(*v).unmanaged {
+                let want = (*x).maximized_horz && (*x).maximized_vert;
+                set_mode(v, if want { Mode::Max } else { Mode::Normal });
+            }
+        });
+        (*v).ls.add(&mut (*x).events.request_minimize, move |data| {
+            let ev = data as *mut wlr_xwayland_minimize_event;
+            if (*v).mapped && !(*v).unmanaged {
+                minimize(v, (*ev).minimize);
+            }
+        });
+        (*v).ls.add(&mut (*x).events.request_move, move |_| {
+            if (*v).mapped && !(*v).unmanaged {
+                start_grab(v, 0);
+            }
+        });
+        (*v).ls.add(&mut (*x).events.request_resize, move |data| {
+            let ev = data as *mut wlr_xwayland_resize_event;
+            if (*v).mapped && !(*v).unmanaged {
+                start_grab(v, (*ev).edges);
             }
         });
         (*v).ls.add(&mut (*x).events.set_title, move |_| update_title(v));
@@ -646,6 +1188,18 @@ pub fn init_xwayland() {
         s.ls.add(&mut (*xw).events.new_surface, |data| {
             new_x11_surface(data as *mut wlr_xwayland_surface)
         });
+    }
+}
+
+/// The window whose surface is `surface`, if it is a toplevel.
+fn view_of_surface(surface: *mut wlr_surface) -> *mut View {
+    unsafe {
+        let t = wlr_xdg_toplevel_try_from_wlr_surface(surface);
+        if t.is_null() {
+            null_mut()
+        } else {
+            (*(*t).base).data as *mut View
+        }
     }
 }
 
@@ -672,22 +1226,55 @@ pub fn init() {
             if v.is_null() {
                 return;
             }
-            (*v).deco = d;
+            (*v).xdg_deco = d;
             (*v).deco_ls
-                .add(&mut (*d).events.request_mode, move |_| set_server_side(d));
+                .add(&mut (*d).events.request_mode, move |_| set_deco_mode(v, d));
             (*v).deco_ls.add(&mut (*d).events.destroy, move |_| {
-                (*v).deco = null_mut();
+                (*v).xdg_deco = null_mut();
+                (*v).xdg_ssd = false;
                 (*v).deco_ls.unlink_all();
             });
-            set_server_side(d);
+            set_deco_mode(v, d);
+        });
+
+        // GTK 3 asks through the KDE protocol; by default it then leaves decorations to us.
+        let kde = wlr_server_decoration_manager_create(s.display);
+        wlr_server_decoration_manager_set_default_mode(
+            kde,
+            wlr_server_decoration_manager_mode_WLR_SERVER_DECORATION_MANAGER_MODE_SERVER,
+        );
+        s.ls.add(&mut (*kde).events.new_decoration, |data| {
+            let d = data as *mut wlr_server_decoration;
+            let surface = (*d).surface;
+            let ls = Box::into_raw(Box::new(Listeners::default()));
+            let update = move || {
+                #[allow(static_mut_refs)]
+                let list = &mut KDE_SSD;
+                list.retain(|&x| x != surface);
+                if (*d).mode == wlr_server_decoration_manager_mode_WLR_SERVER_DECORATION_MANAGER_MODE_SERVER {
+                    list.push(surface);
+                }
+                let v = view_of_surface(surface);
+                if !v.is_null() {
+                    place(v);
+                }
+            };
+            update();
+            (*ls).add(&mut (*d).events.mode, move |_| update());
+            (*ls).add(&mut (*d).events.destroy, move |_| {
+                #[allow(static_mut_refs)]
+                KDE_SSD.retain(|&x| x != surface);
+                (*ls).unlink_all();
+                crate::defer_drop(Box::from_raw(ls));
+            });
         });
 
         let activation = wlr_xdg_activation_v1_create(s.display);
         s.ls.add(&mut (*activation).events.request_activate, |data| {
             let ev = data as *mut wlr_xdg_activation_v1_request_activate_event;
-            let t = wlr_xdg_toplevel_try_from_wlr_surface((*ev).surface);
-            if !t.is_null() && !(*(*t).base).data.is_null() {
-                focus((*(*t).base).data as *mut View);
+            let v = view_of_surface((*ev).surface);
+            if !v.is_null() {
+                focus(v);
             }
         });
     }

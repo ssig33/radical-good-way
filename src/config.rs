@@ -4,7 +4,7 @@
 //!     scale = 1.5
 //!     # preferred UI font family
 //!     font = Noto Sans
-//!     # border color of the focused window
+//!     # title bar and border color of the focused window
 //!     active_color = #3584e4
 
 use std::path::PathBuf;

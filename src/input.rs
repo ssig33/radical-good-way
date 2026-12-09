@@ -5,8 +5,10 @@
 //! Super+q       close window
 //! Super+f       fullscreen
 //! Super+Left / Super+Right   left / right half
-//! Super+Up / Super+Down      fill the screen
+//! Super+Up                   maximize
+//! Super+Down                 restore, or minimize a normal window
 //! Alt+Tab, Super+Tab         next window
+//! Super+left / right drag    move / resize
 //! Print, Shift+Print, Super+Shift+s   screenshot (grim, slurp)
 //! Volume / brightness keys   wpctl, brightnessctl
 //! Ctrl+Alt+F1..F12           switch VT
@@ -14,37 +16,35 @@
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_DRAG, Tag, layer, perf, spawn, srv, view};
+use crate::{T_DRAG, Tag, deco, layer, perf, spawn, srv, view};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
 /// What is under a layout point.
+pub enum Hit {
+    None,
+    /// A client surface, with surface-local coordinates and what it belongs to.
+    Surface(*mut wlr_surface, f64, f64, Owner),
+    /// Our own window frame.
+    Frame(*mut view::View, view::Region),
+}
+
 pub enum Owner {
     None,
     View(*mut view::View),
     Layer(*mut layer::LayerSurface),
 }
 
-pub fn at(lx: f64, ly: f64) -> (*mut wlr_surface, f64, f64, Owner) {
-    let s = srv();
+fn owner_of(node: *mut wlr_scene_node) -> Owner {
+    let mut n = node;
     unsafe {
-        let (mut sx, mut sy) = (0.0, 0.0);
-        let node = wlr_scene_node_at(&mut (*s.scene).tree.node, lx, ly, &mut sx, &mut sy);
-        if node.is_null() || (*node).type_ != wlr_scene_node_type_WLR_SCENE_NODE_BUFFER {
-            return (null_mut(), 0.0, 0.0, Owner::None);
-        }
-        let ss = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
-        let surface = if ss.is_null() { null_mut() } else { (*ss).surface };
-        let mut n = node;
-        let mut owner = Owner::None;
         while !n.is_null() {
             let d = (*n).data;
             if !d.is_null() {
-                owner = match *(d as *const Tag) {
+                return match *(d as *const Tag) {
                     Tag::View => Owner::View(d as *mut view::View),
                     Tag::Layer => Owner::Layer(d as *mut layer::LayerSurface),
                 };
-                break;
             }
             n = if (*n).parent.is_null() {
                 null_mut()
@@ -52,7 +52,41 @@ pub fn at(lx: f64, ly: f64) -> (*mut wlr_surface, f64, f64, Owner) {
                 &mut (*(*n).parent).node
             };
         }
-        (surface, sx, sy, owner)
+    }
+    Owner::None
+}
+
+pub fn at(lx: f64, ly: f64) -> Hit {
+    let s = srv();
+    unsafe {
+        let (mut sx, mut sy) = (0.0, 0.0);
+        let node = wlr_scene_node_at(&mut (*s.scene).tree.node, lx, ly, &mut sx, &mut sy);
+        let owner = if node.is_null() { Owner::None } else { owner_of(node) };
+        // The invisible resize margin of a window wins over windows below it.
+        let below = |v: *mut view::View| s.views.iter().position(|&x| x == v);
+        if let Some((fv, r)) = view::frame_at(lx, ly) {
+            let covered = match owner {
+                Owner::Layer(_) => true,
+                Owner::View(v) => v != fv && below(v) < below(fv),
+                Owner::None => false,
+            };
+            if !covered {
+                return Hit::Frame(fv, r);
+            }
+        }
+        if node.is_null() {
+            return Hit::None;
+        }
+        if (*node).type_ == wlr_scene_node_type_WLR_SCENE_NODE_BUFFER {
+            let ss = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
+            if !ss.is_null() {
+                return Hit::Surface((*ss).surface, sx, sy, owner);
+            }
+        }
+        match owner {
+            Owner::View(v) => Hit::Frame(v, view::region(v, lx, ly)),
+            _ => Hit::None,
+        }
     }
 }
 
@@ -77,11 +111,41 @@ pub fn keyboard_enter(surface: *mut wlr_surface) {
     }
 }
 
-fn set_default_cursor() {
+fn set_cursor(name: &'static str) {
     let s = srv();
-    if !s.cursor_is_default {
-        unsafe { wlr_cursor_set_xcursor(s.cursor, s.xcursor, c"default".as_ptr()) };
-        s.cursor_is_default = true;
+    if s.cursor_name != name {
+        let c = std::ffi::CString::new(name).unwrap();
+        unsafe { wlr_cursor_set_xcursor(s.cursor, s.xcursor, c.as_ptr()) };
+        s.cursor_name = name;
+    }
+}
+
+fn edge_cursor(e: u32) -> &'static str {
+    const T: u32 = wlr_edges_WLR_EDGE_TOP;
+    const B: u32 = wlr_edges_WLR_EDGE_BOTTOM;
+    const L: u32 = wlr_edges_WLR_EDGE_LEFT;
+    const R: u32 = wlr_edges_WLR_EDGE_RIGHT;
+    match e {
+        x if x == T | L => "nw-resize",
+        x if x == T | R => "ne-resize",
+        x if x == B | L => "sw-resize",
+        x if x == B | R => "se-resize",
+        T => "n-resize",
+        B => "s-resize",
+        L => "w-resize",
+        R => "e-resize",
+        _ => "default",
+    }
+}
+
+fn set_hovered(v: *mut view::View, b: Option<deco::Button>) {
+    let s = srv();
+    if s.hovered != v && !s.hovered.is_null() {
+        view::set_hover(s.hovered, None);
+    }
+    s.hovered = if b.is_some() { v } else { null_mut() };
+    if !v.is_null() {
+        view::set_hover(v, b);
     }
 }
 
@@ -92,13 +156,38 @@ fn motion(time: u32) {
         if !s.drag_icon.is_null() {
             wlr_scene_node_set_position(&mut (*s.drag_icon).node, cx as i32, cy as i32);
         }
-        let (surface, sx, sy, _) = at(cx, cy);
-        if surface.is_null() {
-            set_default_cursor();
-            wlr_seat_pointer_clear_focus(s.seat);
-        } else {
-            wlr_seat_pointer_notify_enter(s.seat, surface, sx, sy);
-            wlr_seat_pointer_notify_motion(s.seat, time, sx, sy);
+        if s.grab.is_some() {
+            view::grab_motion();
+            return;
+        }
+        match at(cx, cy) {
+            Hit::Surface(surface, sx, sy, _) => {
+                set_hovered(null_mut(), None);
+                wlr_seat_pointer_notify_enter(s.seat, surface, sx, sy);
+                wlr_seat_pointer_notify_motion(s.seat, time, sx, sy);
+            }
+            Hit::Frame(v, r) => {
+                wlr_seat_pointer_clear_focus(s.seat);
+                match r {
+                    view::Region::Edge(e) => {
+                        set_hovered(null_mut(), None);
+                        set_cursor(edge_cursor(e));
+                    }
+                    view::Region::Button(b) => {
+                        set_hovered(v, Some(b));
+                        set_cursor("default");
+                    }
+                    _ => {
+                        set_hovered(null_mut(), None);
+                        set_cursor("default");
+                    }
+                }
+            }
+            Hit::None => {
+                set_hovered(null_mut(), None);
+                set_cursor("default");
+                wlr_seat_pointer_clear_focus(s.seat);
+            }
         }
     }
 }
@@ -147,10 +236,102 @@ fn binding(sym: u32, mods: u32) -> bool {
         XKB_KEY_f if !focused.is_null() => view::toggle_fullscreen(focused),
         XKB_KEY_Left if !focused.is_null() => view::set_mode(focused, view::Mode::Left),
         XKB_KEY_Right if !focused.is_null() => view::set_mode(focused, view::Mode::Right),
-        XKB_KEY_Up | XKB_KEY_Down if !focused.is_null() => view::set_mode(focused, view::Mode::Max),
+        XKB_KEY_Up if !focused.is_null() => view::set_mode(focused, view::Mode::Max),
+        XKB_KEY_Down if !focused.is_null() => view::restore_or_minimize(focused),
         _ => return false,
     }
     true
+}
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const DOUBLE_CLICK_MS: u32 = 400;
+
+/// Handle a pointer button ourselves. Returns true if clients must not see it.
+fn button(time: u32, btn: u32, state: u32) -> bool {
+    let s = srv();
+    unsafe {
+        let (cx, cy) = ((*s.cursor).x, (*s.cursor).y);
+        if state != wl_pointer_button_state_WL_POINTER_BUTTON_STATE_PRESSED {
+            if s.grab.is_some() {
+                view::end_grab();
+                refresh_pointer();
+            }
+            if let Some((v, b)) = s.pressed.take()
+                && let Hit::Frame(hv, view::Region::Button(hb)) = at(cx, cy)
+                && hv == v
+                && hb == b
+            {
+                view::press_button(v, b);
+            }
+            if s.eaten_buttons > 0 {
+                s.eaten_buttons -= 1;
+                return true;
+            }
+            return false;
+        }
+
+        let hit = at(cx, cy);
+        let kb = wlr_seat_get_keyboard(s.seat);
+        let logo = !kb.is_null() && wlr_keyboard_get_modifiers(kb) & wlr_keyboard_modifier_WLR_MODIFIER_LOGO != 0;
+
+        // Super+drag moves (left button) or resizes (right button) any window.
+        let target = match hit {
+            Hit::Surface(_, _, _, Owner::View(v)) | Hit::Frame(v, _) => v,
+            _ => null_mut(),
+        };
+        if logo && !target.is_null() && (btn == BTN_LEFT || btn == BTN_RIGHT) {
+            view::focus(target);
+            let edges = if btn == BTN_LEFT {
+                0
+            } else {
+                view::nearest_edges(target, cx, cy)
+            };
+            view::start_grab(target, edges);
+            s.eaten_buttons += 1;
+            return true;
+        }
+
+        match hit {
+            Hit::Surface(_, _, _, Owner::View(v)) => {
+                if !layer::exclusive_focus() {
+                    view::focus(v);
+                }
+                false
+            }
+            Hit::Surface(_, _, _, Owner::Layer(l)) => {
+                if (*(*l).wlr).current.keyboard_interactive
+                    == zwlr_layer_surface_v1_keyboard_interactivity_ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+                {
+                    layer::focus(l);
+                }
+                false
+            }
+            Hit::Frame(v, r) => {
+                view::focus(v);
+                if btn == BTN_LEFT {
+                    match r {
+                        view::Region::Title => {
+                            let (t0, v0) = s.last_title_click;
+                            if v0 == v && time.wrapping_sub(t0) < DOUBLE_CLICK_MS {
+                                s.last_title_click = (0, null_mut());
+                                view::toggle_maximize(v);
+                            } else {
+                                s.last_title_click = (time, v);
+                                view::start_grab(v, 0);
+                            }
+                        }
+                        view::Region::Button(b) => s.pressed = Some((v, b)),
+                        view::Region::Edge(e) => view::start_grab(v, e),
+                        view::Region::None => {}
+                    }
+                }
+                s.eaten_buttons += 1;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Virtual keyboards bring their own keymap; physical ones get the one from the environment.
@@ -278,28 +459,11 @@ pub fn init() {
         });
         s.ls.add(&mut (*c).events.button, |data| {
             let _t = perf::span("input.button");
-            let s = srv();
             activity();
             let ev = data as *mut wlr_pointer_button_event;
-            if (*ev).state == wl_pointer_button_state_WL_POINTER_BUTTON_STATE_PRESSED {
-                let (_, _, _, owner) = at((*s.cursor).x, (*s.cursor).y);
-                match owner {
-                    Owner::View(v) => {
-                        if !layer::exclusive_focus() {
-                            view::focus(v);
-                        }
-                    }
-                    Owner::Layer(l) => {
-                        if (*(*l).wlr).current.keyboard_interactive
-                            == zwlr_layer_surface_v1_keyboard_interactivity_ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
-                        {
-                            layer::focus(l);
-                        }
-                    }
-                    Owner::None => {}
-                }
+            if !button((*ev).time_msec, (*ev).button, (*ev).state) {
+                wlr_seat_pointer_notify_button(srv().seat, (*ev).time_msec, (*ev).button, (*ev).state);
             }
-            wlr_seat_pointer_notify_button(s.seat, (*ev).time_msec, (*ev).button, (*ev).state);
         });
         s.ls.add(&mut (*c).events.axis, |data| {
             let s = srv();
@@ -323,7 +487,7 @@ pub fn init() {
             let ev = data as *mut wlr_seat_pointer_request_set_cursor_event;
             if (*ev).seat_client == (*s.seat).pointer_state.focused_client {
                 wlr_cursor_set_surface(s.cursor, (*ev).surface, (*ev).hotspot_x, (*ev).hotspot_y);
-                s.cursor_is_default = false;
+                s.cursor_name = "";
             }
         });
         let shape = wlr_cursor_shape_manager_v1_create(s.display, 1);
@@ -332,7 +496,7 @@ pub fn init() {
             let ev = data as *mut wlr_cursor_shape_manager_v1_request_set_shape_event;
             if (*ev).seat_client == (*s.seat).pointer_state.focused_client {
                 wlr_cursor_set_xcursor(s.cursor, s.xcursor, wlr_cursor_shape_v1_name((*ev).shape));
-                s.cursor_is_default = false;
+                s.cursor_name = "";
             }
         });
         s.ls.add(&mut (*seat).events.request_set_selection, |data| {

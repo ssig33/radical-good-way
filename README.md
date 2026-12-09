@@ -8,13 +8,18 @@ A Wayland compositor in Rust on top of wlroots 0.20.
 - Almost nothing to configure.
 - WTFPL.
 
-## Window rules
+## Windows
 
-- A normal window fills the usable area of its output (the area not reserved by panels such as waybar).
-- Dialogs and fixed-size windows float, centered, at their own size.
-- Super+Left / Super+Right put a window on the left / right half; Super+Up / Super+Down make it fill the output again.
+Windows stack like on any ordinary desktop.
+
+- Each window gets a title bar with its title and minimize / maximize / close buttons, and a 1 px border. The focused window's title bar and border are drawn in `active_color`; other windows' are light gray.
+- Drag the title bar to move a window, drag an edge or corner to resize it, double-click the title bar to maximize or restore it. Dragging a maximized window's title bar restores it.
+- Super+left-drag moves and Super+right-drag resizes any window from anywhere inside it.
+- Clicking a window brings it to the front.
+- New windows open at the size they ask for, centered on their parent window or on the output, and shrunk to fit if needed.
+- Windows that draw their own title bar (GTK header bars, or clients that ask for client-side decorations) get no frame from us.
 - Fullscreen covers the whole output, panels included.
-- The focused window has a 2 px border in `active_color`; other windows have a gray one. Clients are asked to leave out their title bars.
+- Title text is laid out with Pango, so Arabic titles are shaped and right-aligned.
 
 ## Keys
 
@@ -25,8 +30,9 @@ A Wayland compositor in Rust on top of wlroots 0.20.
 | Super+q | close window |
 | Super+f | toggle fullscreen |
 | Super+Left / Super+Right | left / right half |
-| Super+Up / Super+Down | fill the output |
-| Alt+Tab, Super+Tab | next window |
+| Super+Up | maximize |
+| Super+Down | restore a maximized or half-screen window; minimize a normal one |
+| Alt+Tab, Super+Tab | next window (minimized windows included) |
 | Print | screenshot of everything (`grim`) |
 | Shift+Print, Super+Shift+s | screenshot of a region (`grim`, `slurp`) |
 | volume keys | `wpctl` |
@@ -46,7 +52,7 @@ The keyboard layout comes from the usual `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_OPTI
 scale = 1.5
 # Preferred UI font family.
 font = Noto Sans
-# Border color of the focused window.
+# Title bar and border color of the focused window.
 active_color = #3584e4
 ```
 

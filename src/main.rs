@@ -13,6 +13,7 @@ mod ffi {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 mod config;
+mod deco;
 mod fonts;
 mod input;
 mod layer;
@@ -63,7 +64,17 @@ pub struct Server {
     pub trees: [*mut wlr_scene_tree; N_TREES],
     pub cursor: *mut wlr_cursor,
     pub xcursor: *mut wlr_xcursor_manager,
-    pub cursor_is_default: bool,
+    /// xcursor name currently shown; empty while a client sets the cursor.
+    pub cursor_name: &'static str,
+    pub grab: Option<view::Grab>,
+    /// Window whose title bar button is under the pointer.
+    pub hovered: *mut view::View,
+    /// Title bar button pressed and not yet released.
+    pub pressed: Option<(*mut view::View, deco::Button)>,
+    /// Pointer buttons whose press we kept from clients.
+    pub eaten_buttons: u32,
+    /// Last click on a title bar, for double clicks.
+    pub last_title_click: (u32, *mut view::View),
     pub seat: *mut wlr_seat,
     pub foreign_mgr: *mut wlr_foreign_toplevel_manager_v1,
     pub output_mgr: *mut wlr_output_manager_v1,
@@ -223,7 +234,12 @@ unsafe fn run(cfg: Config) {
             trees,
             cursor,
             xcursor,
-            cursor_is_default: false,
+            cursor_name: "",
+            grab: None,
+            hovered: null_mut(),
+            pressed: None,
+            eaten_buttons: 0,
+            last_title_click: (0, null_mut()),
             seat,
             foreign_mgr: wlr_foreign_toplevel_manager_v1_create(display),
             output_mgr: wlr_output_manager_v1_create(display),
@@ -257,10 +273,6 @@ unsafe fn run(cfg: Config) {
         wlr_ext_image_copy_capture_manager_v1_create(display, 1);
         wlr_ext_output_image_capture_source_manager_v1_create(display, 1);
         wlr_xdg_output_manager_v1_create(display, output_layout);
-        wlr_server_decoration_manager_set_default_mode(
-            wlr_server_decoration_manager_create(display),
-            wlr_server_decoration_manager_mode_WLR_SERVER_DECORATION_MANAGER_MODE_SERVER,
-        );
 
         output::init();
         view::init();

@@ -5,6 +5,7 @@
 #include <wlr/backend/libinput.h>
 #include <libinput.h>
 #include <wlr/render/allocator.h>
+#include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
