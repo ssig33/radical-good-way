@@ -451,7 +451,7 @@ pub fn minimize(v: *mut View, on: bool) {
 }
 
 /// Give focus to the most recent window that is not minimized.
-fn focus_next() {
+pub fn focus_next() {
     let s = srv();
     match s.views.iter().copied().find(|&v| unsafe { !(*v).minimized }) {
         Some(v) => focus(v),
