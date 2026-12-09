@@ -16,7 +16,7 @@
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_DRAG, Tag, deco, layer, perf, spawn, srv, view};
+use crate::{T_DRAG, Tag, deco, ime, layer, perf, spawn, srv, view};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -109,6 +109,12 @@ pub fn keyboard_enter(surface: *mut wlr_surface) {
             );
         }
     }
+    ime::focus_changed(surface);
+}
+
+pub fn keyboard_clear() {
+    unsafe { wlr_seat_keyboard_notify_clear_focus(srv().seat) };
+    ime::focus_changed(null_mut());
 }
 
 fn set_cursor(name: &'static str) {
@@ -356,6 +362,12 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
         let ls = Box::into_raw(Box::new(Listeners::default()));
         (*ls).add(&mut (*kb).events.modifiers, move |_| {
             let s = srv();
+            let grab = ime::keyboard_grab(kb);
+            if !grab.is_null() {
+                wlr_input_method_keyboard_grab_v2_set_keyboard(grab, kb);
+                wlr_input_method_keyboard_grab_v2_send_modifiers(grab, &mut (*kb).modifiers);
+                return;
+            }
             wlr_seat_set_keyboard(s.seat, kb);
             wlr_seat_keyboard_notify_modifiers(s.seat, &(*kb).modifiers);
         });
@@ -373,7 +385,17 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
                     handled |= binding(*syms.add(i), mods);
                 }
             }
-            if !handled {
+            if handled {
+                return;
+            }
+            // While the input method grabs the keyboard, keys go to it instead of the client.
+            let grab = ime::keyboard_grab(kb);
+            if !grab.is_null() {
+                wlr_input_method_keyboard_grab_v2_set_keyboard(grab, kb);
+                wlr_input_method_keyboard_grab_v2_send_key(grab, (*ev).time_msec, (*ev).keycode, (*ev).state);
+                return;
+            }
+            {
                 wlr_seat_set_keyboard(s.seat, kb);
                 wlr_seat_keyboard_notify_key(s.seat, (*ev).time_msec, (*ev).keycode, (*ev).state);
             }

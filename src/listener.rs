@@ -54,6 +54,9 @@ pub fn listen(signal: *mut wl_signal, cb: impl FnMut(*mut c_void) + 'static) -> 
 pub struct Listeners(Vec<Box<Listener>>);
 
 impl Listeners {
+    pub const fn new() -> Listeners {
+        Listeners(Vec::new())
+    }
     pub fn add(&mut self, signal: *mut wl_signal, cb: impl FnMut(*mut c_void) + 'static) {
         self.0.push(listen(signal, cb));
     }

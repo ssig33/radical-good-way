@@ -455,11 +455,11 @@ fn focus_next() {
     let s = srv();
     match s.views.iter().copied().find(|&v| unsafe { !(*v).minimized }) {
         Some(v) => focus(v),
-        None => unsafe {
+        None => {
             if s.focused_layer.is_null() {
-                wlr_seat_keyboard_notify_clear_focus(s.seat);
+                input::keyboard_clear();
             }
-        },
+        }
     }
 }
 

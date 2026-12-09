@@ -41,7 +41,7 @@ pub fn unfocus(l: *mut LayerSurface) {
     s.focused_layer = null_mut();
     match s.views.first() {
         Some(&v) => view::focus(v),
-        None => unsafe { wlr_seat_keyboard_notify_clear_focus(s.seat) },
+        None => input::keyboard_clear(),
     }
 }
 

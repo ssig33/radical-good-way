@@ -15,6 +15,7 @@ mod ffi {
 mod config;
 mod deco;
 mod fonts;
+mod ime;
 mod input;
 mod layer;
 mod listener;
@@ -38,8 +39,9 @@ pub const T_TOP: usize = 4;
 pub const T_FULLSCREEN: usize = 5;
 pub const T_UNMANAGED: usize = 6;
 pub const T_OVERLAY: usize = 7;
-pub const T_DRAG: usize = 8;
-const N_TREES: usize = 9;
+pub const T_IME: usize = 8;
+pub const T_DRAG: usize = 9;
+const N_TREES: usize = 10;
 
 /// What a scene node with non-null `data` belongs to. Both `View` and
 /// `LayerSurface` start with this tag.
@@ -278,6 +280,7 @@ unsafe fn run(cfg: Config) {
         view::init();
         layer::init();
         input::init();
+        ime::init();
 
         // Idle inhibitors (video players etc.) keep swayidle from firing.
         let inhibit_mgr = wlr_idle_inhibit_v1_create(display);
