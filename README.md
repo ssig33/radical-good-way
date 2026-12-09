@@ -6,7 +6,7 @@ A Wayland compositor in Rust on top of wlroots 0.20.
 
 - Fast: rendering goes through `wlr_scene` (damage tracking, direct scanout), and window management is a handful of fixed rules.
 - No animations, ever.
-- Arabic, Japanese and Latin text render well out of the box.
+- Title bars are laid out with Pango, so Arabic and Japanese titles render well.
 - Almost nothing to configure.
 - WTFPL.
 
@@ -27,20 +27,16 @@ Windows stack like on any ordinary desktop.
 
 | Key | Action |
 | --- | --- |
-| Super+Return | terminal (`$TERMINAL`, or `foot`) |
-| Super+d | launcher (`fuzzel`, which lists desktop entries) |
 | Super+q | close window |
 | Super+f | toggle fullscreen |
 | Super+Left / Super+Right | left / right half |
 | Super+Up | maximize |
 | Super+Down | restore a maximized or half-screen window; minimize a normal one |
 | Alt+Tab, Super+Tab | next window (minimized windows included) |
-| Print | screenshot of everything (`grim`) |
-| Shift+Print, Super+Shift+s | screenshot of a region (`grim`, `slurp`) |
-| volume keys | `wpctl` |
-| brightness keys | `brightnessctl` |
 | Ctrl+Alt+F1..F12 | switch VT |
 | Super+Shift+e | quit |
+
+Keys that run programs (a terminal, a launcher, volume, ...) are `bind` lines in the configuration; none are built in.
 
 The keyboard layout comes from the usual `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_OPTIONS`, ... environment variables. Touchpads get tap-to-click.
 
@@ -52,17 +48,27 @@ The keyboard layout comes from the usual `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_OPTI
 # Output scale. Without it, each output gets a scale from its pixel density
 # (110 DPI per 1.0, in steps of 0.25).
 scale = 1.5
-# Preferred UI font family.
+# Title bar font family. Without it, `sans-serif`.
 font = Noto Sans
 # Title bar and border color of the focused window.
 active_color = #3584e4
+# Font families clients get for the generic names, most preferred first.
+sans-serif = Noto Sans, Noto Sans CJK JP, Noto Color Emoji
+serif = Noto Serif, Noto Serif CJK JP
+monospace = Noto Sans Mono, Noto Sans Mono CJK JP
+# Run a shell command on a key. May be repeated.
+bind = Super+Return foot
+bind = Super+Shift+s grim -g "$(slurp)"
+bind = XF86AudioMute wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
 ```
 
-`$XDG_CONFIG_HOME/radical-good-way/autostart`, if it exists, is run with `/bin/sh` at startup. Without it, `waybar` is started.
+A `bind` line is the key, then the command, which is run with `/bin/sh -c`. The key is an XKB key name (`Return`, `d`, `Print`, `XF86AudioRaiseVolume`, ...) with any of `Super`, `Shift`, `Ctrl` and `Alt` in front, joined by `+`. A binding fires only when exactly those modifiers are held, and wins over the built-in key of the same combination.
+
+`$XDG_CONFIG_HOME/radical-good-way/autostart`, if it exists, is run with `/bin/sh` at startup. Nothing else is started.
 
 ## Fonts
 
-At startup the compositor writes a fontconfig file to `$XDG_RUNTIME_DIR` and exports it as `FONTCONFIG_FILE` to everything it starts. It puts `font` first for `sans-serif` and `system-ui`, followed by Noto Sans, Noto Sans Arabic UI, Noto Sans CJK JP and Noto Color Emoji, and does the same for `serif` and `monospace`. Text tagged as Arabic, Persian or Urdu prefers a face designed for it. The system and user fontconfig files are still read after these rules.
+When the configuration has a `sans-serif`, `serif` or `monospace` line, the compositor writes a fontconfig file to `$XDG_RUNTIME_DIR` at startup and exports it as `FONTCONFIG_FILE` to everything it starts. The file puts the listed families first for that generic name (`system-ui` follows `sans-serif`), then includes the fontconfig file that was in effect before (`FONTCONFIG_FILE` if it was set, otherwise `/etc/fonts/fonts.conf`). Without those lines, fontconfig is left alone.
 
 ## External tools
 
@@ -85,9 +91,7 @@ X11 programs run through Xwayland, which is started when the first one connects.
 
 ```
 # plus a Rust toolchain (rustup or the rust package)
-sudo pacman -S --needed clang wlroots0.20 wlr-protocols xorg-xwayland \
-  foot fuzzel waybar grim slurp brightnessctl wireplumber \
-  noto-fonts noto-fonts-cjk noto-fonts-emoji
+sudo pacman -S --needed clang wlroots0.20 wlr-protocols xorg-xwayland
 cargo build --release
 ./target/release/radical-good-way    # from a TTY
 ```

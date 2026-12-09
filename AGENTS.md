@@ -8,8 +8,9 @@ Every change has to fit these. When a change would break one of them, ask first.
 
 - Fast. Rendering goes through `wlr_scene`. Do not add work to the per-frame path or per-motion path without a reason, and measure it (see "Measuring").
 - No animations of any kind.
-- Text in any script, Arabic and Japanese included, renders well by default. Anything the compositor draws uses Pango; clients get the fontconfig defaults from `src/fonts.rs`.
-- Very few settings. The config file has `scale`, `font` and `active_color`. Do not add a setting when a fixed, sensible behavior will do.
+- Text in any script, Arabic and Japanese included, renders well by default. Anything the compositor draws uses Pango; clients get the font preferences in the config through `src/fonts.rs`.
+- Very few settings. The config file has `scale`, `font`, `active_color`, the font families for `sans-serif`, `serif` and `monospace`, and `bind`. Do not add a setting when a fixed, sensible behavior will do.
+- No built-in choice of external programs or fonts. Keys that run programs and font families come from the config and have no defaults.
 - Panels, launchers, notifications and the like stay external programs. The compositor implements the Wayland protocols they need instead of doing their job.
 - License is WTFPL.
 
@@ -26,7 +27,7 @@ Every change has to fit these. When a change would break one of them, ask first.
 | `src/layer.rs` | layer-shell |
 | `src/input.rs` | keyboards, pointer, key bindings, pointer hit-testing |
 | `src/ime.rs` | text-input-v3 to input-method-v2 relay (fcitx5 and other IMEs) |
-| `src/fonts.rs` | fontconfig file exported to clients |
+| `src/fonts.rs` | fontconfig file exported to clients when the config lists font families |
 | `src/config.rs` | config file |
 | `src/perf.rs` | measurement points |
 
@@ -60,7 +61,7 @@ Point `XDG_CONFIG_HOME` at a scratch directory with its own `radical-good-way/au
 - `wlrctl pointer move` / `click` moves and clicks the pointer. Dragging needs a small client of wlr-virtual-pointer that sends button down, motion and button up.
 - `wlr-randr` and `wlopm` exercise output management and output power.
 
-Children of the compositor get `FONTCONFIG_FILE`; clients started by hand need it set to `$XDG_RUNTIME_DIR/radical-good-way-<pid>-fonts.conf` to render the same way.
+When the config lists font families, children of the compositor get `FONTCONFIG_FILE`; clients started by hand need it set to `$XDG_RUNTIME_DIR/radical-good-way-<pid>-fonts.conf` to render the same way.
 
 When stopping a test instance, kill it by PID. A pattern that matches the binary's path also matches the user's real session.
 

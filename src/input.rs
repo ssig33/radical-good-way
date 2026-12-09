@@ -1,7 +1,5 @@
 //! Keyboard, pointer, seat and the fixed key bindings.
 //!
-//! Super+Return  terminal ($TERMINAL, or foot)
-//! Super+d       launcher (fuzzel, which reads desktop entries)
 //! Super+q       close window
 //! Super+f       fullscreen
 //! Super+Left / Super+Right   left / right half
@@ -9,14 +7,14 @@
 //! Super+Down                 restore, or minimize a normal window
 //! Alt+Tab, Super+Tab         next window
 //! Super+left / right drag    move / resize
-//! Print, Shift+Print, Super+Shift+s   screenshot (grim, slurp)
-//! Volume / brightness keys   wpctl, brightnessctl
 //! Ctrl+Alt+F1..F12           switch VT
 //! Super+Shift+e              quit
+//!
+//! Keys that run commands come from `bind` lines in the config.
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_DRAG, Tag, deco, ime, layer, perf, spawn, srv, view};
+use crate::{T_DRAG, Tag, config, deco, ime, layer, perf, spawn, srv, view};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -214,8 +212,7 @@ fn binding(sym: u32, mods: u32) -> bool {
     let shift = mods & wlr_keyboard_modifier_WLR_MODIFIER_SHIFT != 0;
     let alt = mods & wlr_keyboard_modifier_WLR_MODIFIER_ALT != 0;
     let focused = s.focused;
-    // Shift turns `e` into `E`; bindings are written in lower case.
-    let lower = if (0x41..=0x5a).contains(&sym) { sym + 0x20 } else { sym };
+    let lower = config::lower(sym);
 
     if (XKB_KEY_XF86Switch_VT_1..=XKB_KEY_XF86Switch_VT_12).contains(&sym) {
         if !s.session.is_null() {
@@ -223,20 +220,18 @@ fn binding(sym: u32, mods: u32) -> bool {
         }
         return true;
     }
+    if let Some(b) = s
+        .cfg
+        .binds
+        .iter()
+        .find(|b| b.sym == lower && b.mods == mods & config::BIND_MODS)
+    {
+        spawn(&b.cmd);
+        return true;
+    }
     match lower {
-        XKB_KEY_XF86AudioRaiseVolume => spawn("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"),
-        XKB_KEY_XF86AudioLowerVolume => spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),
-        XKB_KEY_XF86AudioMute => spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-        XKB_KEY_XF86AudioMicMute => spawn("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"),
-        XKB_KEY_XF86MonBrightnessUp => spawn("brightnessctl set 5%+"),
-        XKB_KEY_XF86MonBrightnessDown => spawn("brightnessctl set 5%-"),
-        XKB_KEY_Print if shift => spawn("grim -g \"$(slurp)\""),
-        XKB_KEY_Print => spawn("grim"),
         XKB_KEY_Tab if alt || logo => view::cycle(),
         _ if !logo => return false,
-        XKB_KEY_Return => spawn("exec ${TERMINAL:-foot}"),
-        XKB_KEY_d => spawn("exec fuzzel"),
-        XKB_KEY_s if shift => spawn("grim -g \"$(slurp)\""),
         XKB_KEY_e if shift => unsafe { wl_display_terminate(s.display) },
         XKB_KEY_q if !focused.is_null() => view::close(focused),
         XKB_KEY_f if !focused.is_null() => view::toggle_fullscreen(focused),

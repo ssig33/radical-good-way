@@ -172,7 +172,7 @@ fn main() {
         );
     }
     let cfg = Config::load();
-    fonts::install(&cfg.font);
+    fonts::install(&cfg);
 
     unsafe { run(cfg) };
 }
@@ -334,17 +334,16 @@ unsafe fn run(cfg: Config) {
             wl_event_source_timer_update(TIMER, 10_000);
         }
 
-        spawn(
-            "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE FONTCONFIG_FILE >/dev/null 2>&1",
-        );
+        spawn(&format!(
+            "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE{} >/dev/null 2>&1",
+            if fonts::installed() { " FONTCONFIG_FILE" } else { "" }
+        ));
         let autostart = config::dir().join("autostart");
         if autostart.exists() {
             spawn(&format!(
                 "exec /bin/sh '{}'",
                 autostart.display().to_string().replace('\'', "'\\''")
             ));
-        } else {
-            spawn("exec waybar");
         }
 
         wl_display_run(display);
@@ -361,9 +360,7 @@ unsafe fn run(cfg: Config) {
         wlr_xcursor_manager_destroy(s.xcursor);
         wlr_cursor_destroy(s.cursor);
         wlr_backend_destroy(s.backend);
-        if let Some(f) = std::env::var_os("FONTCONFIG_FILE") {
-            let _ = std::fs::remove_file(f);
-        }
+        fonts::remove();
         wl_display_destroy(display);
     }
 }
