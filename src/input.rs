@@ -198,7 +198,7 @@ fn motion(time: u32) {
 
 /// Re-evaluate what the pointer is over after windows changed.
 pub fn refresh_pointer() {
-    motion(crate::now().tv_sec as u32 * 1000);
+    motion(crate::now_msec());
 }
 
 fn activity() {

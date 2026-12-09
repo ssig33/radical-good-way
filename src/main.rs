@@ -150,6 +150,16 @@ pub fn now() -> timespec {
     }
 }
 
+/// The current time in the form of input event timestamps: CLOCK_MONOTONIC
+/// milliseconds, wrapping at `u32::MAX`.
+pub fn now_msec() -> u32 {
+    msec(&now())
+}
+
+fn msec(t: &timespec) -> u32 {
+    (t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000) as u32
+}
+
 pub fn cstr(p: *const std::ffi::c_char) -> String {
     if p.is_null() {
         String::new()
@@ -362,5 +372,28 @@ unsafe fn run(cfg: Config) {
         wlr_backend_destroy(s.backend);
         fonts::remove();
         wl_display_destroy(display);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msec_keeps_the_sub_second_part() {
+        let t = timespec {
+            tv_sec: 12,
+            tv_nsec: 999_999_999,
+        };
+        assert_eq!(msec(&t), 12_999);
+    }
+
+    #[test]
+    fn msec_wraps_after_49_days() {
+        let t = timespec {
+            tv_sec: 4_294_968,
+            tv_nsec: 5_000_000,
+        };
+        assert_eq!(msec(&t), 709);
     }
 }
