@@ -51,7 +51,7 @@ scale = 1.5
 # Title bar font family. Without it, `sans-serif`.
 font = Noto Sans
 # Title bar and border color of the focused window.
-active_color = #3584e4
+active_color = #9b4dca
 # Font families clients get for the generic names, most preferred first.
 sans-serif = Noto Sans, Noto Sans CJK JP, Noto Color Emoji
 serif = Noto Serif, Noto Serif CJK JP

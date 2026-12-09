@@ -5,7 +5,7 @@
 //!     # title bar font family
 //!     font = Noto Sans
 //!     # title bar and border color of the focused window
-//!     active_color = #3584e4
+//!     active_color = #9b4dca
 //!     # font families clients get for the generic names, most preferred first
 //!     sans-serif = Noto Sans, Noto Sans CJK JP, Noto Color Emoji
 //!     serif = Noto Serif, Noto Serif CJK JP
@@ -106,7 +106,7 @@ impl Config {
         let mut cfg = Config {
             scale: None,
             font: "sans-serif".into(),
-            active_color: parse_color("#3584e4").unwrap(),
+            active_color: parse_color("#9b4dca").unwrap(),
             sans_serif: Vec::new(),
             serif: Vec::new(),
             monospace: Vec::new(),
