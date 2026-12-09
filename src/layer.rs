@@ -39,10 +39,7 @@ pub fn unfocus(l: *mut LayerSurface) {
         return;
     }
     s.focused_layer = null_mut();
-    match s.views.first() {
-        Some(&v) => view::focus(v),
-        None => input::keyboard_clear(),
-    }
+    view::focus_next();
 }
 
 pub fn exclusive_focus() -> bool {
