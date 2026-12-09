@@ -2,6 +2,8 @@
 
 A Wayland compositor in Rust on top of wlroots 0.20.
 
+![radical-good-way with two windows and waybar](docs/screenshot.png)
+
 - Fast: rendering goes through `wlr_scene` (damage tracking, direct scanout), and window management is a handful of fixed rules.
 - No animations, ever.
 - Arabic, Japanese and Latin text render well out of the box.
