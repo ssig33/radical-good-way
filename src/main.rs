@@ -1,0 +1,354 @@
+#![allow(non_upper_case_globals)]
+
+#[allow(
+    non_camel_case_types,
+    non_upper_case_globals,
+    non_snake_case,
+    dead_code,
+    unsafe_op_in_unsafe_fn,
+    unnecessary_transmutes,
+    clippy::all
+)]
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+mod config;
+mod fonts;
+mod input;
+mod layer;
+mod listener;
+mod output;
+mod perf;
+mod view;
+
+use config::Config;
+use ffi::*;
+use listener::Listeners;
+use std::any::Any;
+use std::ffi::{CStr, CString, c_void};
+use std::ptr::null_mut;
+
+/// Stacking order of the scene, bottom to top.
+pub const T_BACKDROP: usize = 0;
+pub const T_BACKGROUND: usize = 1;
+pub const T_BOTTOM: usize = 2;
+pub const T_WINDOWS: usize = 3;
+pub const T_TOP: usize = 4;
+pub const T_FULLSCREEN: usize = 5;
+pub const T_UNMANAGED: usize = 6;
+pub const T_OVERLAY: usize = 7;
+pub const T_DRAG: usize = 8;
+const N_TREES: usize = 9;
+
+/// What a scene node with non-null `data` belongs to. Both `View` and
+/// `LayerSurface` start with this tag.
+#[repr(u8)]
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Tag {
+    View,
+    Layer,
+}
+
+pub struct Server {
+    pub display: *mut wl_display,
+    pub event_loop: *mut wl_event_loop,
+    pub backend: *mut wlr_backend,
+    pub session: *mut wlr_session,
+    pub renderer: *mut wlr_renderer,
+    pub allocator: *mut wlr_allocator,
+    pub compositor: *mut wlr_compositor,
+    pub scene: *mut wlr_scene,
+    pub scene_layout: *mut wlr_scene_output_layout,
+    pub output_layout: *mut wlr_output_layout,
+    pub trees: [*mut wlr_scene_tree; N_TREES],
+    pub cursor: *mut wlr_cursor,
+    pub xcursor: *mut wlr_xcursor_manager,
+    pub cursor_is_default: bool,
+    pub seat: *mut wlr_seat,
+    pub foreign_mgr: *mut wlr_foreign_toplevel_manager_v1,
+    pub output_mgr: *mut wlr_output_manager_v1,
+    pub relative_pointer_mgr: *mut wlr_relative_pointer_manager_v1,
+    pub idle_notifier: *mut wlr_idle_notifier_v1,
+    pub idle_inhibitors: usize,
+    pub outputs: Vec<*mut output::Output>,
+    /// Mapped, managed windows, most recently focused first.
+    pub views: Vec<*mut view::View>,
+    pub focused: *mut view::View,
+    pub focused_layer: *mut layer::LayerSurface,
+    pub drag_icon: *mut wlr_scene_tree,
+    pub keyboards: usize,
+    pub cfg: Config,
+    pub ls: Listeners,
+    trash: Vec<Box<dyn Any>>,
+    trash_scheduled: bool,
+}
+
+static mut SERVER: *mut Server = null_mut();
+
+/// The compositor is single-threaded and the server lives for the whole process.
+pub fn srv() -> &'static mut Server {
+    unsafe { &mut *SERVER }
+}
+
+/// Free `b` once the current event has been dispatched. Used for objects whose
+/// listeners may still be on the stack.
+pub fn defer_drop(b: Box<dyn Any>) {
+    let s = srv();
+    s.trash.push(b);
+    if !s.trash_scheduled {
+        s.trash_scheduled = true;
+        unsafe extern "C" fn empty(_: *mut c_void) {
+            let s = srv();
+            s.trash.clear();
+            s.trash_scheduled = false;
+        }
+        unsafe { wl_event_loop_add_idle(s.event_loop, Some(empty), null_mut()) };
+    }
+}
+
+/// Run a shell command, detached from the compositor.
+pub fn spawn(cmd: &str) {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new("/bin/sh");
+    c.arg("-c").arg(cmd).process_group(0);
+    unsafe {
+        c.pre_exec(|| {
+            // wl_event_loop_add_signal blocks signals; children must not inherit that.
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigprocmask(libc::SIG_SETMASK, &set, null_mut());
+            Ok(())
+        });
+    }
+    match c.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("radical-good-way: cannot run {cmd}: {e}"),
+    }
+}
+
+pub fn now() -> timespec {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    timespec {
+        tv_sec: ts.tv_sec,
+        tv_nsec: ts.tv_nsec,
+    }
+}
+
+pub fn cstr(p: *const std::ffi::c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn main() {
+    perf::init();
+    let debug = std::env::var_os("RGW_DEBUG").is_some();
+    unsafe {
+        wlr_log_init(
+            if debug {
+                wlr_log_importance_WLR_DEBUG
+            } else {
+                wlr_log_importance_WLR_ERROR
+            },
+            None,
+        );
+    }
+    let cfg = Config::load();
+    fonts::install(&cfg.font);
+
+    unsafe { run(cfg) };
+}
+
+unsafe fn run(cfg: Config) {
+    unsafe {
+        let display = wl_display_create();
+        let event_loop = wl_display_get_event_loop(display);
+        let mut session = null_mut();
+        let backend = wlr_backend_autocreate(event_loop, &mut session);
+        if backend.is_null() {
+            eprintln!("radical-good-way: failed to create a backend");
+            std::process::exit(1);
+        }
+        let renderer = wlr_renderer_autocreate(backend);
+        if renderer.is_null() {
+            eprintln!("radical-good-way: failed to create a renderer");
+            std::process::exit(1);
+        }
+        wlr_renderer_init_wl_shm(renderer, display);
+        let allocator = wlr_allocator_autocreate(backend, renderer);
+
+        let compositor = wlr_compositor_create(display, 6, renderer);
+        wlr_subcompositor_create(display);
+        wlr_data_device_manager_create(display);
+
+        let output_layout = wlr_output_layout_create(display);
+        let scene = wlr_scene_create();
+        let scene_layout = wlr_scene_attach_output_layout(scene, output_layout);
+        if !wlr_renderer_get_texture_formats(renderer, wlr_buffer_cap_WLR_BUFFER_CAP_DMABUF).is_null() {
+            let dmabuf = wlr_linux_dmabuf_v1_create_with_renderer(display, 5, renderer);
+            wlr_scene_set_linux_dmabuf_v1(scene, dmabuf);
+        }
+        let mut trees = [null_mut(); N_TREES];
+        for t in trees.iter_mut() {
+            *t = wlr_scene_tree_create(&mut (*scene).tree);
+        }
+
+        let cursor = wlr_cursor_create();
+        wlr_cursor_attach_output_layout(cursor, output_layout);
+        let theme = std::env::var("XCURSOR_THEME").ok().and_then(|t| CString::new(t).ok());
+        let size = std::env::var("XCURSOR_SIZE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24);
+        let xcursor = wlr_xcursor_manager_create(theme.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), size);
+
+        let seat = wlr_seat_create(display, c"seat0".as_ptr());
+
+        let server = Box::new(Server {
+            display,
+            event_loop,
+            backend,
+            session,
+            renderer,
+            allocator,
+            compositor,
+            scene,
+            scene_layout,
+            output_layout,
+            trees,
+            cursor,
+            xcursor,
+            cursor_is_default: false,
+            seat,
+            foreign_mgr: wlr_foreign_toplevel_manager_v1_create(display),
+            output_mgr: wlr_output_manager_v1_create(display),
+            relative_pointer_mgr: wlr_relative_pointer_manager_v1_create(display),
+            idle_notifier: wlr_idle_notifier_v1_create(display),
+            idle_inhibitors: 0,
+            outputs: Vec::new(),
+            views: Vec::new(),
+            focused: null_mut(),
+            focused_layer: null_mut(),
+            drag_icon: null_mut(),
+            keyboards: 0,
+            cfg,
+            ls: Listeners::default(),
+            trash: Vec::new(),
+            trash_scheduled: false,
+        });
+        SERVER = Box::into_raw(server);
+        let s = srv();
+
+        // Protocols that need nothing from us beyond existing.
+        wlr_viewporter_create(display);
+        wlr_presentation_create(display, backend, 2);
+        wlr_single_pixel_buffer_manager_v1_create(display);
+        wlr_fractional_scale_manager_v1_create(display, 1);
+        wlr_primary_selection_v1_device_manager_create(display);
+        wlr_data_control_manager_v1_create(display);
+        wlr_ext_data_control_manager_v1_create(display, 1);
+        wlr_screencopy_manager_v1_create(display);
+        wlr_export_dmabuf_manager_v1_create(display);
+        wlr_ext_image_copy_capture_manager_v1_create(display, 1);
+        wlr_ext_output_image_capture_source_manager_v1_create(display, 1);
+        wlr_xdg_output_manager_v1_create(display, output_layout);
+        wlr_server_decoration_manager_set_default_mode(
+            wlr_server_decoration_manager_create(display),
+            wlr_server_decoration_manager_mode_WLR_SERVER_DECORATION_MANAGER_MODE_SERVER,
+        );
+
+        output::init();
+        view::init();
+        layer::init();
+        input::init();
+
+        // Idle inhibitors (video players etc.) keep swayidle from firing.
+        let inhibit_mgr = wlr_idle_inhibit_v1_create(display);
+        s.ls.add(&mut (*inhibit_mgr).events.new_inhibitor, |data| {
+            let inhibitor = data as *mut wlr_idle_inhibitor_v1;
+            let s = srv();
+            s.idle_inhibitors += 1;
+            wlr_idle_notifier_v1_set_inhibited(s.idle_notifier, true);
+            let slot: *mut Option<Box<listener::Listener>> = Box::into_raw(Box::new(None));
+            *slot = Some(listener::listen(&mut (*inhibitor).events.destroy, move |_| {
+                let s = srv();
+                s.idle_inhibitors -= 1;
+                wlr_idle_notifier_v1_set_inhibited(s.idle_notifier, s.idle_inhibitors > 0);
+                let mut b = Box::from_raw(slot);
+                if let Some(l) = b.as_mut() {
+                    l.unlink();
+                }
+                defer_drop(b);
+            }));
+        });
+
+        let socket = wl_display_add_socket_auto(display);
+        if socket.is_null() {
+            eprintln!("radical-good-way: failed to open a Wayland socket");
+            std::process::exit(1);
+        }
+        if !wlr_backend_start(backend) {
+            eprintln!("radical-good-way: failed to start the backend");
+            std::process::exit(1);
+        }
+        std::env::set_var("WAYLAND_DISPLAY", cstr(socket));
+        std::env::set_var("XDG_CURRENT_DESKTOP", "radical-good-way:wlroots");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        view::init_xwayland();
+
+        unsafe extern "C" fn on_signal(_: i32, _: *mut c_void) -> i32 {
+            unsafe { wl_display_terminate(srv().display) };
+            0
+        }
+        wl_event_loop_add_signal(event_loop, libc::SIGTERM, Some(on_signal), null_mut());
+        wl_event_loop_add_signal(event_loop, libc::SIGINT, Some(on_signal), null_mut());
+
+        if perf::enabled() {
+            static mut TIMER: *mut wl_event_source = null_mut();
+            unsafe extern "C" fn tick(_: *mut c_void) -> i32 {
+                perf::report();
+                unsafe { wl_event_source_timer_update(TIMER, 10_000) };
+                0
+            }
+            TIMER = wl_event_loop_add_timer(event_loop, Some(tick), null_mut());
+            wl_event_source_timer_update(TIMER, 10_000);
+        }
+
+        spawn(
+            "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE FONTCONFIG_FILE >/dev/null 2>&1",
+        );
+        let autostart = config::dir().join("autostart");
+        if autostart.exists() {
+            spawn(&format!(
+                "exec /bin/sh '{}'",
+                autostart.display().to_string().replace('\'', "'\\''")
+            ));
+        } else {
+            spawn("exec waybar");
+        }
+
+        wl_display_run(display);
+
+        perf::report();
+        wl_display_destroy_clients(display);
+        // wlroots asserts that nothing listens to an object when it is destroyed.
+        let s = srv();
+        s.ls.unlink_all();
+        for &o in &s.outputs {
+            output::forget(o);
+        }
+        wlr_scene_node_destroy(&mut (*s.scene).tree.node);
+        wlr_xcursor_manager_destroy(s.xcursor);
+        wlr_cursor_destroy(s.cursor);
+        wlr_backend_destroy(s.backend);
+        if let Some(f) = std::env::var_os("FONTCONFIG_FILE") {
+            let _ = std::fs::remove_file(f);
+        }
+        wl_display_destroy(display);
+    }
+}

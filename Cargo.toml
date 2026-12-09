@@ -1,0 +1,17 @@
+[package]
+name = "radical-good-way"
+version = "0.1.0"
+edition = "2024"
+license = "WTFPL"
+description = "A fast, animation-free, opinionated Wayland compositor built on wlroots"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+bindgen = "0.72"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

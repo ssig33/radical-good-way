@@ -1,0 +1,372 @@
+//! Keyboard, pointer, seat and the fixed key bindings.
+//!
+//! Super+Return  terminal ($TERMINAL, or foot)
+//! Super+d       launcher (fuzzel, which reads desktop entries)
+//! Super+q       close window
+//! Super+f       fullscreen
+//! Super+Left / Super+Right   left / right half
+//! Super+Up / Super+Down      fill the screen
+//! Alt+Tab, Super+Tab         next window
+//! Print, Shift+Print, Super+Shift+s   screenshot (grim, slurp)
+//! Volume / brightness keys   wpctl, brightnessctl
+//! Ctrl+Alt+F1..F12           switch VT
+//! Super+Shift+e              quit
+
+use crate::ffi::*;
+use crate::listener::Listeners;
+use crate::{T_DRAG, Tag, layer, perf, spawn, srv, view};
+use std::ffi::c_void;
+use std::ptr::null_mut;
+
+/// What is under a layout point.
+pub enum Owner {
+    None,
+    View(*mut view::View),
+    Layer(*mut layer::LayerSurface),
+}
+
+pub fn at(lx: f64, ly: f64) -> (*mut wlr_surface, f64, f64, Owner) {
+    let s = srv();
+    unsafe {
+        let (mut sx, mut sy) = (0.0, 0.0);
+        let node = wlr_scene_node_at(&mut (*s.scene).tree.node, lx, ly, &mut sx, &mut sy);
+        if node.is_null() || (*node).type_ != wlr_scene_node_type_WLR_SCENE_NODE_BUFFER {
+            return (null_mut(), 0.0, 0.0, Owner::None);
+        }
+        let ss = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
+        let surface = if ss.is_null() { null_mut() } else { (*ss).surface };
+        let mut n = node;
+        let mut owner = Owner::None;
+        while !n.is_null() {
+            let d = (*n).data;
+            if !d.is_null() {
+                owner = match *(d as *const Tag) {
+                    Tag::View => Owner::View(d as *mut view::View),
+                    Tag::Layer => Owner::Layer(d as *mut layer::LayerSurface),
+                };
+                break;
+            }
+            n = if (*n).parent.is_null() {
+                null_mut()
+            } else {
+                &mut (*(*n).parent).node
+            };
+        }
+        (surface, sx, sy, owner)
+    }
+}
+
+pub fn keyboard_enter(surface: *mut wlr_surface) {
+    let s = srv();
+    unsafe {
+        if surface.is_null() {
+            return;
+        }
+        let kb = wlr_seat_get_keyboard(s.seat);
+        if kb.is_null() {
+            wlr_seat_keyboard_notify_enter(s.seat, surface, std::ptr::null(), 0, std::ptr::null());
+        } else {
+            wlr_seat_keyboard_notify_enter(
+                s.seat,
+                surface,
+                (*kb).keycodes.as_ptr(),
+                (*kb).num_keycodes,
+                &(*kb).modifiers,
+            );
+        }
+    }
+}
+
+fn set_default_cursor() {
+    let s = srv();
+    if !s.cursor_is_default {
+        unsafe { wlr_cursor_set_xcursor(s.cursor, s.xcursor, c"default".as_ptr()) };
+        s.cursor_is_default = true;
+    }
+}
+
+fn motion(time: u32) {
+    let s = srv();
+    unsafe {
+        let (cx, cy) = ((*s.cursor).x, (*s.cursor).y);
+        if !s.drag_icon.is_null() {
+            wlr_scene_node_set_position(&mut (*s.drag_icon).node, cx as i32, cy as i32);
+        }
+        let (surface, sx, sy, _) = at(cx, cy);
+        if surface.is_null() {
+            set_default_cursor();
+            wlr_seat_pointer_clear_focus(s.seat);
+        } else {
+            wlr_seat_pointer_notify_enter(s.seat, surface, sx, sy);
+            wlr_seat_pointer_notify_motion(s.seat, time, sx, sy);
+        }
+    }
+}
+
+/// Re-evaluate what the pointer is over after windows changed.
+pub fn refresh_pointer() {
+    motion(crate::now().tv_sec as u32 * 1000);
+}
+
+fn activity() {
+    let s = srv();
+    unsafe { wlr_idle_notifier_v1_notify_activity(s.idle_notifier, s.seat) };
+}
+
+fn binding(sym: u32, mods: u32) -> bool {
+    let s = srv();
+    let logo = mods & wlr_keyboard_modifier_WLR_MODIFIER_LOGO != 0;
+    let shift = mods & wlr_keyboard_modifier_WLR_MODIFIER_SHIFT != 0;
+    let alt = mods & wlr_keyboard_modifier_WLR_MODIFIER_ALT != 0;
+    let focused = s.focused;
+    // Shift turns `e` into `E`; bindings are written in lower case.
+    let lower = if (0x41..=0x5a).contains(&sym) { sym + 0x20 } else { sym };
+
+    if (XKB_KEY_XF86Switch_VT_1..=XKB_KEY_XF86Switch_VT_12).contains(&sym) {
+        if !s.session.is_null() {
+            unsafe { wlr_session_change_vt(s.session, sym - XKB_KEY_XF86Switch_VT_1 + 1) };
+        }
+        return true;
+    }
+    match lower {
+        XKB_KEY_XF86AudioRaiseVolume => spawn("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"),
+        XKB_KEY_XF86AudioLowerVolume => spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),
+        XKB_KEY_XF86AudioMute => spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+        XKB_KEY_XF86AudioMicMute => spawn("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"),
+        XKB_KEY_XF86MonBrightnessUp => spawn("brightnessctl set 5%+"),
+        XKB_KEY_XF86MonBrightnessDown => spawn("brightnessctl set 5%-"),
+        XKB_KEY_Print if shift => spawn("grim -g \"$(slurp)\""),
+        XKB_KEY_Print => spawn("grim"),
+        XKB_KEY_Tab if alt || logo => view::cycle(),
+        _ if !logo => return false,
+        XKB_KEY_Return => spawn("exec ${TERMINAL:-foot}"),
+        XKB_KEY_d => spawn("exec fuzzel"),
+        XKB_KEY_s if shift => spawn("grim -g \"$(slurp)\""),
+        XKB_KEY_e if shift => unsafe { wl_display_terminate(s.display) },
+        XKB_KEY_q if !focused.is_null() => view::close(focused),
+        XKB_KEY_f if !focused.is_null() => view::toggle_fullscreen(focused),
+        XKB_KEY_Left if !focused.is_null() => view::set_mode(focused, view::Mode::Left),
+        XKB_KEY_Right if !focused.is_null() => view::set_mode(focused, view::Mode::Right),
+        XKB_KEY_Up | XKB_KEY_Down if !focused.is_null() => view::set_mode(focused, view::Mode::Max),
+        _ => return false,
+    }
+    true
+}
+
+/// Virtual keyboards bring their own keymap; physical ones get the one from the environment.
+fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
+    let s = srv();
+    unsafe {
+        let kb = wlr_keyboard_from_input_device(dev);
+        if physical {
+            // Layout and options come from XKB_DEFAULT_* in the environment.
+            let ctx = xkb_context_new(xkb_context_flags_XKB_CONTEXT_NO_FLAGS);
+            let keymap = xkb_keymap_new_from_names(
+                ctx,
+                std::ptr::null(),
+                xkb_keymap_compile_flags_XKB_KEYMAP_COMPILE_NO_FLAGS,
+            );
+            wlr_keyboard_set_keymap(kb, keymap);
+            xkb_keymap_unref(keymap);
+            xkb_context_unref(ctx);
+            wlr_keyboard_set_repeat_info(kb, 25, 600);
+        }
+
+        let ls = Box::into_raw(Box::new(Listeners::default()));
+        (*ls).add(&mut (*kb).events.modifiers, move |_| {
+            let s = srv();
+            wlr_seat_set_keyboard(s.seat, kb);
+            wlr_seat_keyboard_notify_modifiers(s.seat, &(*kb).modifiers);
+        });
+        (*ls).add(&mut (*kb).events.key, move |data| {
+            let _t = perf::span("input.key");
+            let s = srv();
+            activity();
+            let ev = data as *mut wlr_keyboard_key_event;
+            let mut handled = false;
+            if (*ev).state == wl_keyboard_key_state_WL_KEYBOARD_KEY_STATE_PRESSED {
+                let mods = wlr_keyboard_get_modifiers(kb);
+                let mut syms: *const xkb_keysym_t = std::ptr::null();
+                let n = xkb_state_key_get_syms((*kb).xkb_state, (*ev).keycode + 8, &mut syms);
+                for i in 0..n.max(0) as usize {
+                    handled |= binding(*syms.add(i), mods);
+                }
+            }
+            if !handled {
+                wlr_seat_set_keyboard(s.seat, kb);
+                wlr_seat_keyboard_notify_key(s.seat, (*ev).time_msec, (*ev).keycode, (*ev).state);
+            }
+        });
+        (*ls).add(&mut (*dev).events.destroy, move |_| {
+            let s = srv();
+            s.keyboards -= 1;
+            update_caps();
+            (*ls).unlink_all();
+            crate::defer_drop(Box::from_raw(ls));
+        });
+        wlr_seat_set_keyboard(s.seat, kb);
+        s.keyboards += 1;
+    }
+}
+
+fn update_caps() {
+    let s = srv();
+    let mut caps = wl_seat_capability_WL_SEAT_CAPABILITY_POINTER;
+    if s.keyboards > 0 {
+        caps |= wl_seat_capability_WL_SEAT_CAPABILITY_KEYBOARD;
+    }
+    unsafe { wlr_seat_set_capabilities(s.seat, caps) };
+}
+
+pub fn init() {
+    let s = srv();
+    unsafe {
+        s.ls.add(&mut (*s.backend).events.new_input, |data| {
+            let dev = data as *mut wlr_input_device;
+            let s = srv();
+            match (*dev).type_ {
+                wlr_input_device_type_WLR_INPUT_DEVICE_KEYBOARD => new_keyboard(dev, true),
+                wlr_input_device_type_WLR_INPUT_DEVICE_POINTER => {
+                    if wlr_input_device_is_libinput(dev) {
+                        libinput_device_config_tap_set_enabled(wlr_libinput_get_device_handle(dev) as _, 1);
+                    }
+                    wlr_cursor_attach_input_device(s.cursor, dev);
+                }
+                _ => {}
+            }
+            update_caps();
+        });
+
+        // wtype, ydotool-style tools and remote desktops.
+        let vk = wlr_virtual_keyboard_manager_v1_create(s.display);
+        s.ls.add(&mut (*vk).events.new_virtual_keyboard, |data| {
+            let kb = data as *mut wlr_virtual_keyboard_v1;
+            new_keyboard(&mut (*kb).keyboard.base, false);
+            update_caps();
+        });
+        let vp = wlr_virtual_pointer_manager_v1_create(s.display);
+        s.ls.add(&mut (*vp).events.new_virtual_pointer, |data| {
+            let ev = data as *mut wlr_virtual_pointer_v1_new_pointer_event;
+            wlr_cursor_attach_input_device(srv().cursor, &mut (*(*ev).new_pointer).pointer.base);
+        });
+
+        let c = s.cursor;
+        s.ls.add(&mut (*c).events.motion, |data| {
+            let _t = perf::span("input.motion");
+            let s = srv();
+            activity();
+            let ev = data as *mut wlr_pointer_motion_event;
+            wlr_cursor_move(s.cursor, &mut (*(*ev).pointer).base, (*ev).delta_x, (*ev).delta_y);
+            wlr_relative_pointer_manager_v1_send_relative_motion(
+                s.relative_pointer_mgr,
+                s.seat,
+                (*ev).time_msec as u64 * 1000,
+                (*ev).delta_x,
+                (*ev).delta_y,
+                (*ev).unaccel_dx,
+                (*ev).unaccel_dy,
+            );
+            motion((*ev).time_msec);
+        });
+        s.ls.add(&mut (*c).events.motion_absolute, |data| {
+            let _t = perf::span("input.motion");
+            let s = srv();
+            activity();
+            let ev = data as *mut wlr_pointer_motion_absolute_event;
+            wlr_cursor_warp_absolute(s.cursor, &mut (*(*ev).pointer).base, (*ev).x, (*ev).y);
+            motion((*ev).time_msec);
+        });
+        s.ls.add(&mut (*c).events.button, |data| {
+            let _t = perf::span("input.button");
+            let s = srv();
+            activity();
+            let ev = data as *mut wlr_pointer_button_event;
+            if (*ev).state == wl_pointer_button_state_WL_POINTER_BUTTON_STATE_PRESSED {
+                let (_, _, _, owner) = at((*s.cursor).x, (*s.cursor).y);
+                match owner {
+                    Owner::View(v) => {
+                        if !layer::exclusive_focus() {
+                            view::focus(v);
+                        }
+                    }
+                    Owner::Layer(l) => {
+                        if (*(*l).wlr).current.keyboard_interactive
+                            == zwlr_layer_surface_v1_keyboard_interactivity_ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+                        {
+                            layer::focus(l);
+                        }
+                    }
+                    Owner::None => {}
+                }
+            }
+            wlr_seat_pointer_notify_button(s.seat, (*ev).time_msec, (*ev).button, (*ev).state);
+        });
+        s.ls.add(&mut (*c).events.axis, |data| {
+            let s = srv();
+            activity();
+            let ev = data as *mut wlr_pointer_axis_event;
+            wlr_seat_pointer_notify_axis(
+                s.seat,
+                (*ev).time_msec,
+                (*ev).orientation,
+                (*ev).delta,
+                (*ev).delta_discrete,
+                (*ev).source,
+                (*ev).relative_direction,
+            );
+        });
+        s.ls.add(&mut (*c).events.frame, |_| wlr_seat_pointer_notify_frame(srv().seat));
+
+        let seat = s.seat;
+        s.ls.add(&mut (*seat).events.request_set_cursor, |data| {
+            let s = srv();
+            let ev = data as *mut wlr_seat_pointer_request_set_cursor_event;
+            if (*ev).seat_client == (*s.seat).pointer_state.focused_client {
+                wlr_cursor_set_surface(s.cursor, (*ev).surface, (*ev).hotspot_x, (*ev).hotspot_y);
+                s.cursor_is_default = false;
+            }
+        });
+        let shape = wlr_cursor_shape_manager_v1_create(s.display, 1);
+        s.ls.add(&mut (*shape).events.request_set_shape, |data| {
+            let s = srv();
+            let ev = data as *mut wlr_cursor_shape_manager_v1_request_set_shape_event;
+            if (*ev).seat_client == (*s.seat).pointer_state.focused_client {
+                wlr_cursor_set_xcursor(s.cursor, s.xcursor, wlr_cursor_shape_v1_name((*ev).shape));
+                s.cursor_is_default = false;
+            }
+        });
+        s.ls.add(&mut (*seat).events.request_set_selection, |data| {
+            let ev = data as *mut wlr_seat_request_set_selection_event;
+            wlr_seat_set_selection(srv().seat, (*ev).source, (*ev).serial);
+        });
+        s.ls.add(&mut (*seat).events.request_set_primary_selection, |data| {
+            let ev = data as *mut wlr_seat_request_set_primary_selection_event;
+            wlr_seat_set_primary_selection(srv().seat, (*ev).source, (*ev).serial);
+        });
+        s.ls.add(&mut (*seat).events.request_start_drag, |data| {
+            let s = srv();
+            let ev = data as *mut wlr_seat_request_start_drag_event;
+            if wlr_seat_validate_pointer_grab_serial(s.seat, (*ev).origin, (*ev).serial) {
+                wlr_seat_start_pointer_drag(s.seat, (*ev).drag, (*ev).serial);
+            } else {
+                wlr_data_source_destroy((*(*ev).drag).source);
+            }
+        });
+        s.ls.add(&mut (*seat).events.start_drag, |data| {
+            let s = srv();
+            let drag = data as *mut wlr_drag;
+            if (*drag).icon.is_null() {
+                return;
+            }
+            s.drag_icon = wlr_scene_drag_icon_create(s.trees[T_DRAG], (*drag).icon);
+            wlr_scene_node_set_position(&mut (*s.drag_icon).node, (*s.cursor).x as i32, (*s.cursor).y as i32);
+            let ls = Box::into_raw(Box::new(Listeners::default()));
+            (*ls).add(&mut (*drag).events.destroy, move |_: *mut c_void| {
+                srv().drag_icon = null_mut();
+                (*ls).unlink_all();
+                crate::defer_drop(Box::from_raw(ls));
+            });
+        });
+    }
+    update_caps();
+}
