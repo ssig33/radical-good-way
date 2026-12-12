@@ -1,4 +1,4 @@
-//! Server-side title bars, drawn with cairo and Pango (so titles in Arabic,
+//! Server-side title bars and the window list, drawn with cairo and Pango (so titles in Arabic,
 //! Japanese, ... are shaped and laid out right-to-left where needed) into a
 //! `wlr_buffer` that the scene shows.
 
@@ -11,6 +11,8 @@ pub const BORDER: i32 = 1;
 pub const BUTTON_W: i32 = 44;
 pub const INACTIVE_BG: [f32; 4] = [0.93, 0.93, 0.93, 1.0];
 pub const INACTIVE_FG: [f64; 3] = [0.45, 0.45, 0.45];
+/// Minimized windows in the window list.
+const DIM_FG: [f64; 3] = [0.68, 0.68, 0.68];
 pub const INACTIVE_BORDER: [f32; 4] = [0.65, 0.65, 0.65, 1.0];
 const CLOSE_HOVER: [f64; 3] = [0.91, 0.07, 0.14];
 
@@ -189,27 +191,41 @@ pub fn render(st: &TitleState, font: &str, active_color: [f32; 4]) -> *mut wlr_b
             cairo_stroke(cr);
         }
 
-        // Title. Pango picks the direction from the text, so Arabic aligns right.
+        // Title.
         let text_w = (w - 3 * BUTTON_W - 20).max(0);
         if text_w > 0 && !st.title.is_empty() {
-            let layout = pango_cairo_create_layout(cr);
-            let desc = CString::new(format!("{font} 10")).unwrap_or_default();
-            let fd = pango_font_description_from_string(desc.as_ptr());
-            pango_layout_set_font_description(layout, fd);
-            pango_font_description_free(fd);
-            pango_layout_set_single_paragraph_mode(layout, 1);
-            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-            pango_layout_set_width(layout, text_w * PANGO_SCALE);
-            pango_layout_set_text(layout, st.title.as_ptr() as *const c_char, st.title.len() as c_int);
-            let (mut _tw, mut th) = (0, 0);
-            pango_layout_get_pixel_size(layout, &mut _tw, &mut th);
-            cairo_set_source_rgba(cr, fg[0], fg[1], fg[2], 1.0);
-            cairo_move_to(cr, 10.0, ((TITLE_H - th) / 2) as f64);
-            pango_cairo_show_layout(cr, layout);
-            g_object_unref(layout);
+            draw_text(cr, &st.title, font, 0, text_w, fg);
         }
 
         cairo_destroy(cr);
+        into_buffer(surface, pw, ph)
+    }
+}
+
+/// One line of text, starting 10 px from the left, in the `TITLE_H` high row at `y`.
+/// Pango picks the direction from the text, so Arabic aligns right.
+unsafe fn draw_text(cr: *mut cairo_t, text: &str, font: &str, y: i32, width: i32, color: [f64; 3]) {
+    unsafe {
+        let layout = pango_cairo_create_layout(cr);
+        let desc = CString::new(format!("{font} 10")).unwrap_or_default();
+        let fd = pango_font_description_from_string(desc.as_ptr());
+        pango_layout_set_font_description(layout, fd);
+        pango_font_description_free(fd);
+        pango_layout_set_single_paragraph_mode(layout, 1);
+        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+        pango_layout_set_width(layout, width * PANGO_SCALE);
+        pango_layout_set_text(layout, text.as_ptr() as *const c_char, text.len() as c_int);
+        let (mut _tw, mut th) = (0, 0);
+        pango_layout_get_pixel_size(layout, &mut _tw, &mut th);
+        cairo_set_source_rgba(cr, color[0], color[1], color[2], 1.0);
+        cairo_move_to(cr, 10.0, (y + (TITLE_H - th) / 2) as f64);
+        pango_cairo_show_layout(cr, layout);
+        g_object_unref(layout);
+    }
+}
+
+unsafe fn into_buffer(surface: *mut cairo_surface_t, pw: i32, ph: i32) -> *mut wlr_buffer {
+    unsafe {
         cairo_surface_flush(surface);
         let b = Box::into_raw(Box::new(CairoBuffer {
             base: std::mem::zeroed(),
@@ -217,6 +233,48 @@ pub fn render(st: &TitleState, font: &str, active_color: [f32; 4]) -> *mut wlr_b
         }));
         wlr_buffer_init(&mut (*b).base, &BUFFER_IMPL, pw, ph);
         &mut (*b).base
+    }
+}
+
+/// A line of the window list.
+pub struct Row {
+    pub text: String,
+    pub selected: bool,
+    pub dim: bool,
+}
+
+/// Draw the window list, `TITLE_H` per row. The caller owns the buffer as with `render`.
+pub fn render_list(rows: &[Row], width: i32, scale: f64, font: &str, active_color: [f32; 4]) -> *mut wlr_buffer {
+    let (pw, ph) = (
+        (width as f64 * scale).ceil() as i32,
+        ((rows.len() as i32 * TITLE_H) as f64 * scale).ceil() as i32,
+    );
+    unsafe {
+        let surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+        let cr = cairo_create(surface);
+        cairo_scale(cr, scale, scale);
+        let bg = INACTIVE_BG;
+        cairo_set_source_rgba(cr, bg[0] as f64, bg[1] as f64, bg[2] as f64, 1.0);
+        cairo_paint(cr);
+        for (i, row) in rows.iter().enumerate() {
+            let y = i as i32 * TITLE_H;
+            let fg = if row.selected {
+                let c = active_color;
+                cairo_set_source_rgba(cr, c[0] as f64, c[1] as f64, c[2] as f64, 1.0);
+                cairo_rectangle(cr, 0.0, y as f64, width as f64, TITLE_H as f64);
+                cairo_fill(cr);
+                text_color(c)
+            } else if row.dim {
+                DIM_FG
+            } else {
+                INACTIVE_FG
+            };
+            if width > 20 && !row.text.is_empty() {
+                draw_text(cr, &row.text, font, y, width - 20, fg);
+            }
+        }
+        cairo_destroy(cr);
+        into_buffer(surface, pw, ph)
     }
 }
 

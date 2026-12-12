@@ -32,7 +32,7 @@ Windows stack like on any ordinary desktop.
 | Super+Left / Super+Right | left / right half |
 | Super+Up | maximize |
 | Super+Down | restore a maximized or half-screen window; minimize a normal one |
-| Alt+Tab, Super+Tab | next window (minimized windows included) |
+| Alt+Tab, Super+Tab | list the windows, most recently used first and minimized ones included, and select the next one; the selected window is outlined, and releasing Alt / Super focuses it |
 | Ctrl+Alt+F1..F12 | switch VT |
 | Super+Shift+e | quit |
 

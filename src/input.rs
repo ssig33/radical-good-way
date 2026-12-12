@@ -5,7 +5,7 @@
 //! Super+Left / Super+Right   left / right half
 //! Super+Up                   maximize
 //! Super+Down                 restore, or minimize a normal window
-//! Alt+Tab, Super+Tab         next window
+//! Alt+Tab, Super+Tab         select the next window; releasing Alt / Super focuses it
 //! Super+left / right drag    move / resize
 //! Ctrl+Alt+F1..F12           switch VT
 //! Super+Shift+e              quit
@@ -14,7 +14,7 @@
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_DRAG, Tag, config, deco, ime, layer, perf, spawn, srv, view};
+use crate::{T_DRAG, Tag, config, deco, ime, layer, perf, spawn, srv, switcher, view};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -206,7 +206,7 @@ fn activity() {
     unsafe { wlr_idle_notifier_v1_notify_activity(s.idle_notifier, s.seat) };
 }
 
-fn binding(sym: u32, mods: u32) -> bool {
+fn binding(kb: *mut wlr_keyboard, sym: u32, mods: u32) -> bool {
     let s = srv();
     let logo = mods & wlr_keyboard_modifier_WLR_MODIFIER_LOGO != 0;
     let shift = mods & wlr_keyboard_modifier_WLR_MODIFIER_SHIFT != 0;
@@ -230,7 +230,8 @@ fn binding(sym: u32, mods: u32) -> bool {
         return true;
     }
     match lower {
-        XKB_KEY_Tab if alt || logo => view::cycle(),
+        XKB_KEY_Tab if alt => switcher::next(kb, wlr_keyboard_modifier_WLR_MODIFIER_ALT),
+        XKB_KEY_Tab if logo => switcher::next(kb, wlr_keyboard_modifier_WLR_MODIFIER_LOGO),
         _ if !logo => return false,
         XKB_KEY_e if shift => unsafe { wl_display_terminate(s.display) },
         XKB_KEY_q if !focused.is_null() => view::close(focused),
@@ -272,6 +273,7 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
             return false;
         }
 
+        switcher::cancel();
         let hit = at(cx, cy);
         let kb = wlr_seat_get_keyboard(s.seat);
         let logo = !kb.is_null() && wlr_keyboard_get_modifiers(kb) & wlr_keyboard_modifier_WLR_MODIFIER_LOGO != 0;
@@ -357,6 +359,7 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
         let ls = Box::into_raw(Box::new(Listeners::default()));
         (*ls).add(&mut (*kb).events.modifiers, move |_| {
             let s = srv();
+            switcher::modifiers_changed(kb);
             let grab = ime::keyboard_grab(kb);
             if !grab.is_null() {
                 wlr_input_method_keyboard_grab_v2_set_keyboard(grab, kb);
@@ -377,7 +380,7 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
                 let mut syms: *const xkb_keysym_t = std::ptr::null();
                 let n = xkb_state_key_get_syms((*kb).xkb_state, (*ev).keycode + 8, &mut syms);
                 for i in 0..n.max(0) as usize {
-                    handled |= binding(*syms.add(i), mods);
+                    handled |= binding(kb, *syms.add(i), mods);
                 }
             }
             if handled {
@@ -398,6 +401,7 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
         (*ls).add(&mut (*dev).events.destroy, move |_| {
             let s = srv();
             s.keyboards -= 1;
+            switcher::keyboard_destroyed(kb);
             update_caps();
             (*ls).unlink_all();
             crate::defer_drop(Box::from_raw(ls));

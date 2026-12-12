@@ -23,7 +23,8 @@ Every change has to fit these. When a change would break one of them, ask first.
 | `src/listener.rs` | `wl_signal` to Rust closure glue (`Listeners`), `wl_list` iteration |
 | `src/output.rs` | outputs, scale, output management (wlr-randr), output power (wlopm) |
 | `src/view.rs` | windows (xdg-shell and Xwayland), placement, focus, move/resize grabs, frame hit-testing |
-| `src/deco.rs` | title bar rendering with cairo and Pango into a `wlr_buffer` |
+| `src/deco.rs` | title bar and window list rendering with cairo and Pango into a `wlr_buffer` |
+| `src/switcher.rs` | window list and outline shown during Alt+Tab |
 | `src/layer.rs` | layer-shell |
 | `src/input.rs` | keyboards, pointer, key bindings, pointer hit-testing |
 | `src/ime.rs` | text-input-v3 to input-method-v2 relay (fcitx5 and other IMEs) |

@@ -21,6 +21,7 @@ mod layer;
 mod listener;
 mod output;
 mod perf;
+mod switcher;
 mod view;
 
 use config::Config;
@@ -40,8 +41,9 @@ pub const T_FULLSCREEN: usize = 5;
 pub const T_UNMANAGED: usize = 6;
 pub const T_OVERLAY: usize = 7;
 pub const T_IME: usize = 8;
-pub const T_DRAG: usize = 9;
-const N_TREES: usize = 10;
+pub const T_SWITCHER: usize = 9;
+pub const T_DRAG: usize = 10;
+const N_TREES: usize = 11;
 
 /// What a scene node with non-null `data` belongs to. Both `View` and
 /// `LayerSurface` start with this tag.
@@ -88,6 +90,8 @@ pub struct Server {
     pub views: Vec<*mut view::View>,
     pub focused: *mut view::View,
     pub focused_layer: *mut layer::LayerSurface,
+    /// The Alt+Tab list, while it is up.
+    pub switcher: Option<switcher::Switcher>,
     pub drag_icon: *mut wlr_scene_tree,
     pub keyboards: usize,
     pub cfg: Config,
@@ -262,6 +266,7 @@ unsafe fn run(cfg: Config) {
             views: Vec::new(),
             focused: null_mut(),
             focused_layer: null_mut(),
+            switcher: None,
             drag_icon: null_mut(),
             keyboards: 0,
             cfg,

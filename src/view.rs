@@ -7,7 +7,7 @@
 use crate::deco::{self, BORDER, Button, TITLE_H, TitleState};
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_FULLSCREEN, T_UNMANAGED, T_WINDOWS, Tag, cstr, input, layer, output, perf, srv};
+use crate::{T_FULLSCREEN, T_UNMANAGED, T_WINDOWS, Tag, cstr, input, layer, output, perf, srv, switcher};
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
 
@@ -520,11 +520,26 @@ pub fn focus(v: *mut View) {
     }
 }
 
-/// Alt+Tab: bring the least recently used window to the front.
-pub fn cycle() {
-    if let Some(&v) = srv().views.last() {
-        focus(v);
+/// The window with its frame, as last laid out.
+pub fn frame_box(v: *mut View) -> wlr_box {
+    let (b, t) = extents(v);
+    let c = unsafe { (*v).shown };
+    wlr_box {
+        x: c.x - b,
+        y: c.y - t - b,
+        width: c.width + 2 * b,
+        height: c.height + t + 2 * b,
     }
+}
+
+/// The title, or the app id of a window without one.
+pub fn label(v: *mut View) -> String {
+    let (t, a) = title(v);
+    if t.is_empty() { a } else { t }
+}
+
+pub fn is_minimized(v: *mut View) -> bool {
+    unsafe { (*v).minimized }
 }
 
 pub fn set_hover(v: *mut View, b: Option<Button>) {
@@ -854,6 +869,7 @@ fn unmap(v: *mut View) {
         }
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, false);
         s.views.retain(|&x| x != v);
+        switcher::remove(v);
         (*v).foreign_ls.unlink_all();
         (*v).foreign_ls = Listeners::default();
         if !(*v).foreign.is_null() {
