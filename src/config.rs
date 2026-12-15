@@ -148,7 +148,11 @@ impl Config {
             "serif" => self.serif = parse_families(v),
             "monospace" => self.monospace = parse_families(v),
             "bind" => match parse_bind(v) {
-                Some(b) => self.binds.push(b),
+                Some(b) => {
+                    // Like every other setting, a later line for the same key wins.
+                    self.binds.retain(|x| (x.mods, x.sym) != (b.mods, b.sym));
+                    self.binds.push(b);
+                }
                 None => return false,
             },
             _ => return false,
@@ -215,6 +219,13 @@ mod tests {
         let c = Config::parse("bind = Super+a one\nbind = nosuchkey two\nbind = Super+b three\n");
         let cmds: Vec<&str> = c.binds.iter().map(|b| b.cmd.as_str()).collect();
         assert_eq!(cmds, ["one", "three"]);
+    }
+
+    #[test]
+    fn a_later_bind_for_the_same_key_wins() {
+        let c = Config::parse("bind = Super+a one\nbind = Super+Shift+a two\nbind = Super+A three\n");
+        let binds: Vec<(u32, &str)> = c.binds.iter().map(|b| (b.mods, b.cmd.as_str())).collect();
+        assert_eq!(binds, [(LOGO | SHIFT, "two"), (LOGO, "three")]);
     }
 
     #[test]

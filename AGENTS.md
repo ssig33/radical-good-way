@@ -45,6 +45,7 @@ Every change has to fit these. When a change would break one of them, ask first.
 
 ```
 cargo build --release
+cargo test
 ```
 
 Needs clang, wlroots0.20, wlr-protocols, pango and cairo. `cargo fmt` uses `rustfmt.toml`.

@@ -154,20 +154,29 @@ pub fn remove(v: *mut view::View) {
         return;
     };
     sw.views.remove(i);
-    if sw.views.is_empty() {
-        cancel();
-        return;
+    match selection_after_removal(sw.selected, i, sw.views.len()) {
+        Some(sel) => {
+            sw.selected = sel;
+            draw(sw);
+        }
+        None => cancel(),
     }
-    if i < sw.selected {
-        sw.selected -= 1;
+}
+
+/// The selection after row `removed` is taken out, leaving `len` rows; `None`
+/// when none are left. A removed selection at the end moves to the new last
+/// row rather than wrapping to the focused window, so the switch still happens.
+fn selection_after_removal(selected: usize, removed: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
     }
-    sw.selected %= sw.views.len();
-    draw(sw);
+    let sel = if removed < selected { selected - 1 } else { selected };
+    Some(sel.min(len - 1))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::visible;
+    use super::{selection_after_removal, visible};
 
     #[test]
     fn all_rows_when_they_fit() {
@@ -182,5 +191,28 @@ mod tests {
         assert_eq!(visible(10, 4, 4), 1..5);
         assert_eq!(visible(10, 9, 4), 6..10);
         assert_eq!(visible(10, 5, 0), 5..6);
+    }
+
+    #[test]
+    fn removing_a_row_keeps_the_selected_window() {
+        // [A, B, C, D] with C selected.
+        assert_eq!(selection_after_removal(2, 0, 3), Some(1));
+        assert_eq!(selection_after_removal(2, 1, 3), Some(1));
+        assert_eq!(selection_after_removal(2, 3, 3), Some(2));
+    }
+
+    #[test]
+    fn removing_the_selected_row_selects_its_neighbor() {
+        // The row that moved up into its place.
+        assert_eq!(selection_after_removal(1, 1, 3), Some(1));
+        // The new last row, not the focused window at the top.
+        assert_eq!(selection_after_removal(3, 3, 3), Some(2));
+        assert_eq!(selection_after_removal(1, 1, 1), Some(0));
+        assert_eq!(selection_after_removal(0, 0, 2), Some(0));
+    }
+
+    #[test]
+    fn removing_the_last_row_ends_the_switch() {
+        assert_eq!(selection_after_removal(0, 0, 0), None);
     }
 }

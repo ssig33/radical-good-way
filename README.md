@@ -42,7 +42,7 @@ The keyboard layout comes from the usual `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_OPTI
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/radical-good-way/config` (usually `~/.config/radical-good-way/config`). Every line is optional.
+`$XDG_CONFIG_HOME/radical-good-way/config` (usually `~/.config/radical-good-way/config`). Every line is optional. Lines starting with `#` are comments; a `#` anywhere else is part of the value. When a setting appears more than once, the last line wins; for `bind`, that means the last line for the same key. A line that cannot be used is reported on stderr and ignored.
 
 ```
 # Output scale. Without it, each output gets a scale from its pixel density
