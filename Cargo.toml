@@ -9,7 +9,7 @@ description = "A fast, animation-free, opinionated Wayland compositor built on w
 libc = "0.2"
 
 [build-dependencies]
-bindgen = "0.72"
+bindgen = "0.73"
 
 [profile.release]
 lto = true
