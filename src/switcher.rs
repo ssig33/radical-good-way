@@ -1,6 +1,6 @@
-//! Alt+Tab / Super+Tab: while the modifier is held, a list of windows in the
-//! middle of the output and a thick outline around the selected one. Releasing
-//! the modifier focuses the selected window.
+//! Alt+Tab / Super+Tab: while the modifier is held, a list of the windows on
+//! the current workspace in the middle of the output and a thick outline
+//! around the selected one. Releasing the modifier focuses the selected window.
 
 use crate::ffi::*;
 use crate::{T_SWITCHER, deco, input, layer, output, perf, srv, view};
@@ -34,7 +34,8 @@ pub fn next(kb: *mut wlr_keyboard, modifier: u32) {
         return;
     }
     let o = output::at_cursor();
-    if s.views.is_empty() || o.is_null() {
+    let views: Vec<_> = s.views.iter().copied().filter(|&v| view::visible(v)).collect();
+    if views.is_empty() || o.is_null() {
         return;
     }
     // Without keyboard focus, no client takes the modifier's press and release for a tap.
@@ -47,8 +48,8 @@ pub fn next(kb: *mut wlr_keyboard, modifier: u32) {
         let sw = s.switcher.insert(Switcher {
             kb,
             modifier,
-            views: s.views.clone(),
-            selected: if s.focused.is_null() { 0 } else { 1 % s.views.len() },
+            selected: if s.focused.is_null() { 0 } else { 1 % views.len() },
+            views,
             area: (*o).usable,
             scale: (*(*o).wlr).scale as f64,
             tree,

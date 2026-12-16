@@ -31,12 +31,21 @@ fn main() {
             .expect("wayland-scanner");
         assert!(st.success());
     }
+    let wl_protocols = pkg_config(&["--variable=pkgdatadir", "wayland-protocols"]);
+    let xml = format!("{}/staging/ext-workspace/ext-workspace-v1.xml", wl_protocols.trim());
+    std::fs::create_dir_all(out.join("wayland-protocols")).unwrap();
+    let header = out.join("wayland-protocols/ext-workspace-v1-enum.h");
+    let st = Command::new("wayland-scanner")
+        .args(["enum-header", &xml, header.to_str().unwrap()])
+        .status()
+        .expect("wayland-scanner");
+    assert!(st.success());
 
     let mut builder = bindgen::Builder::default()
         .header("wrapper.h")
         .clang_arg(format!("-I{}", out.display()))
         .allowlist_function("wlr_.*|wl_.*|xkb_.*|libinput_device_config_tap_set_enabled")
-        .allowlist_type("wlr_.*|wl_.*|xkb_.*")
+        .allowlist_type("wlr_.*|wl_.*|xkb_.*|ext_workspace_.*")
         .allowlist_var("WLR_.*|WL_.*|XKB_.*")
         .derive_default(true)
         .layout_tests(false)

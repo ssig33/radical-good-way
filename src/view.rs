@@ -7,7 +7,7 @@
 use crate::deco::{self, BORDER, Button, TITLE_H, TitleState};
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_FULLSCREEN, T_UNMANAGED, T_WINDOWS, Tag, cstr, input, layer, output, perf, srv, switcher};
+use crate::{T_UNMANAGED, Tag, cstr, input, layer, output, perf, srv, switcher, workspace};
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
 
@@ -63,6 +63,8 @@ pub struct View {
     minimized: bool,
     hover: Option<Button>,
     pub output: *mut output::Output,
+    /// Index into `Server::workspaces`.
+    ws: usize,
     mapped: bool,
     /// Override-redirect X11 window (menus, tooltips): not managed at all.
     unmanaged: bool,
@@ -93,6 +95,7 @@ impl View {
             minimized: false,
             hover: None,
             output: null_mut(),
+            ws: 0,
             mapped: false,
             unmanaged: false,
             foreign: null_mut(),
@@ -199,9 +202,14 @@ fn request_size(v: *mut View, w: i32, h: i32) {
 fn create_tree(v: *mut View, content: impl FnOnce(*mut wlr_scene_tree)) {
     let s = srv();
     unsafe {
-        let parent = s.trees[if (*v).unmanaged { T_UNMANAGED } else { T_WINDOWS }];
+        let parent = if (*v).unmanaged {
+            s.trees[T_UNMANAGED]
+        } else {
+            s.workspaces.list[s.workspaces.current].windows
+        };
         let tree = wlr_scene_tree_create(parent);
         (*tree).node.data = v as *mut c_void;
+        (*v).ws = s.workspaces.current;
         content(tree);
         if !(*v).unmanaged {
             for b in (*v).border.iter_mut() {
@@ -221,10 +229,11 @@ fn output_scale(v: *mut View) -> f64 {
     }
 }
 
-/// Re-render the title bar if anything it shows changed.
+/// Re-render the title bar if anything it shows changed. Windows on hidden
+/// workspaces wait until theirs is shown (`workspace_shown`).
 fn refresh_title(v: *mut View) {
     unsafe {
-        if (*v).title.is_null() || !(*v).mapped {
+        if (*v).title.is_null() || !(*v).mapped || !visible(v) {
             return;
         }
         let (_, t) = extents(v);
@@ -304,11 +313,12 @@ pub fn place(v: *mut View) {
         };
 
         let s = srv();
-        let parent = s.trees[if (*v).mode == Mode::Full {
-            T_FULLSCREEN
+        let ws = &s.workspaces.list[(*v).ws];
+        let parent = if (*v).mode == Mode::Full {
+            ws.fullscreen
         } else {
-            T_WINDOWS
-        }];
+            ws.windows
+        };
         if (*(*v).tree).node.parent != parent {
             wlr_scene_node_reparent(&mut (*(*v).tree).node, parent);
         }
@@ -450,10 +460,15 @@ pub fn minimize(v: *mut View, on: bool) {
     input::refresh_pointer();
 }
 
-/// Give focus to the most recent window that is not minimized.
+/// Give focus to the most recent window on the current workspace that is not minimized.
 pub fn focus_next() {
     let s = srv();
-    match s.views.iter().copied().find(|&v| unsafe { !(*v).minimized }) {
+    match s
+        .views
+        .iter()
+        .copied()
+        .find(|&v| visible(v) && unsafe { !(*v).minimized })
+    {
         Some(v) => focus(v),
         None => {
             if s.focused_layer.is_null() {
@@ -490,13 +505,18 @@ fn set_active(v: *mut View, on: bool) {
     refresh_title(v);
 }
 
-/// Raise `v`, make it the active window and give it the keyboard.
+/// Raise `v`, make it the active window and give it the keyboard, showing its
+/// workspace if it is on another one.
 pub fn focus(v: *mut View) {
     let _t = perf::span("view.focus");
     let s = srv();
     unsafe {
         if !(*v).mapped {
             return;
+        }
+        let revealed = !visible(v);
+        if revealed {
+            workspace::reveal((*v).ws);
         }
         if (*v).minimized {
             minimize(v, false);
@@ -512,12 +532,60 @@ pub fn focus(v: *mut View) {
         s.views.retain(|&x| x != v);
         s.views.insert(0, v);
         wlr_scene_node_raise_to_top(&mut (*(*v).tree).node);
+        if revealed {
+            workspace_shown();
+            input::refresh_pointer();
+        }
         if layer::exclusive_focus() {
             return;
         }
         s.focused_layer = null_mut();
         input::keyboard_enter(surface(v));
     }
+}
+
+/// Take the focus from the focused window without giving it to another.
+pub fn unfocus() {
+    let s = srv();
+    let v = s.focused;
+    if !v.is_null() {
+        s.focused = null_mut();
+        set_active(v, false);
+    }
+}
+
+/// Whether `v` is on the workspace being shown.
+pub fn visible(v: *mut View) -> bool {
+    unsafe { (*v).ws == srv().workspaces.current }
+}
+
+/// The current workspace was just shown: bring the title bars that changed
+/// while it was hidden up to date.
+pub fn workspace_shown() {
+    for &v in &srv().views {
+        if visible(v) {
+            refresh_title(v);
+        }
+    }
+}
+
+/// Move `v` to workspace `n`; it stays there and the focus stays here.
+pub fn send_to_workspace(v: *mut View, n: usize) {
+    let s = srv();
+    unsafe {
+        if n >= s.workspaces.list.len() || (*v).ws == n {
+            return;
+        }
+        cancel_grab_of(v);
+        switcher::remove(v);
+        (*v).ws = n;
+        place(v);
+        if s.focused == v {
+            unfocus();
+            focus_next();
+        }
+    }
+    input::refresh_pointer();
 }
 
 /// The window with its frame, as last laid out.
@@ -555,7 +623,7 @@ pub fn set_hover(v: *mut View, b: Option<Button>) {
 pub fn region(v: *mut View, lx: f64, ly: f64) -> Region {
     unsafe {
         let (b, t) = extents(v);
-        if t == 0 || (*v).minimized {
+        if t == 0 || (*v).minimized || !visible(v) {
             return Region::None;
         }
         let c = (*v).shown;
@@ -808,6 +876,7 @@ fn map(v: *mut View, parent: *mut View) {
     unsafe {
         (*v).mapped = true;
         (*v).minimized = false;
+        (*v).ws = s.workspaces.current;
         if (*v).output.is_null() {
             (*v).output = output::at_cursor();
         }
