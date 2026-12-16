@@ -23,6 +23,19 @@ Windows stack like on any ordinary desktop.
 - Fullscreen covers the whole output, panels included.
 - Title text is laid out with Pango, so Arabic titles are shaped and right-aligned.
 
+## Workspaces
+
+There is a fixed number of workspaces, named 1, 2, ... (4 unless the configuration says otherwise). They are shared by all outputs: showing a workspace shows its windows on every output. New windows open on the workspace being shown. Fullscreen windows stay on their workspace. Switching turns scene trees off and on and nothing else; nothing animates.
+
+Focusing a window on another workspace, from a taskbar for example, shows that workspace.
+
+Panels see and switch workspaces through ext-workspace-v1. In waybar, that is the `ext/workspaces` module:
+
+```jsonc
+"modules-left": ["ext/workspaces", "wlr/taskbar"],
+"ext/workspaces": { "on-click": "activate" },
+```
+
 ## Keys
 
 | Key | Action |
@@ -32,9 +45,13 @@ Windows stack like on any ordinary desktop.
 | Super+Left / Super+Right | left / right half |
 | Super+Up | maximize |
 | Super+Down | restore a maximized or half-screen window; minimize a normal one |
-| Alt+Tab, Super+Tab | list the windows, most recently used first and minimized ones included, and select the next one; the selected window is outlined, and releasing Alt / Super focuses it |
+| Super+1..9, Super+0 | show workspace 1..9, 10 |
+| Super+Shift+1..9, Super+Shift+0 | send the focused window to workspace 1..9, 10 |
+| Alt+Tab, Super+Tab | list the windows on the workspace, most recently used first and minimized ones included, and select the next one; the selected window is outlined, and releasing Alt / Super focuses it |
 | Ctrl+Alt+F1..F12 | switch VT |
 | Super+Shift+e | quit |
+
+The digit keys are the top row by position, whatever the layout puts on them.
 
 Keys that run programs (a terminal, a launcher, volume, ...) are `bind` lines in the configuration; none are built in.
 
@@ -52,6 +69,8 @@ scale = 1.5
 font = Noto Sans
 # Title bar and border color of the focused window.
 active_color = #9b4dca
+# Number of workspaces, 1 to 10. Without it, 4.
+workspaces = 4
 # Font families clients get for the generic names, most preferred first.
 sans-serif = Noto Sans, Noto Sans CJK JP, Noto Color Emoji
 serif = Noto Serif, Noto Serif CJK JP
@@ -76,7 +95,7 @@ Panels, launchers and the like run as separate programs. The compositor implemen
 
 | Tool | Protocols |
 | --- | --- |
-| waybar (including `wlr/taskbar`) | layer-shell, xdg-output, wlr-foreign-toplevel-management |
+| waybar (including `wlr/taskbar` and `ext/workspaces`) | layer-shell, xdg-output, wlr-foreign-toplevel-management, ext-workspace |
 | fuzzel, mako, swaybg | layer-shell |
 | wlr-randr | wlr-output-management |
 | wlopm | wlr-output-power-management |

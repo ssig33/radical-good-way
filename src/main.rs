@@ -23,6 +23,7 @@ mod output;
 mod perf;
 mod switcher;
 mod view;
+mod workspace;
 
 use config::Config;
 use ffi::*;
@@ -94,6 +95,7 @@ pub struct Server {
     pub switcher: Option<switcher::Switcher>,
     pub drag_icon: *mut wlr_scene_tree,
     pub keyboards: usize,
+    pub workspaces: workspace::Workspaces,
     pub cfg: Config,
     pub ls: Listeners,
     trash: Vec<Box<dyn Any>>,
@@ -269,6 +271,7 @@ unsafe fn run(cfg: Config) {
             switcher: None,
             drag_icon: null_mut(),
             keyboards: 0,
+            workspaces: workspace::Workspaces::new(),
             cfg,
             ls: Listeners::default(),
             trash: Vec::new(),
@@ -291,6 +294,7 @@ unsafe fn run(cfg: Config) {
         wlr_ext_output_image_capture_source_manager_v1_create(display, 1);
         wlr_xdg_output_manager_v1_create(display, output_layout);
 
+        workspace::init();
         output::init();
         view::init();
         layer::init();

@@ -6,6 +6,8 @@
 //! Super+Up                   maximize
 //! Super+Down                 restore, or minimize a normal window
 //! Alt+Tab, Super+Tab         select the next window; releasing Alt / Super focuses it
+//! Super+1..9, Super+0        show workspace 1..10
+//! Super+Shift+1..9, 0        send the focused window to workspace 1..10
 //! Super+left / right drag    move / resize
 //! Ctrl+Alt+F1..F12           switch VT
 //! Super+Shift+e              quit
@@ -14,7 +16,7 @@
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_DRAG, Tag, config, deco, ime, layer, perf, spawn, srv, switcher, view};
+use crate::{T_DRAG, Tag, config, deco, ime, layer, perf, spawn, srv, switcher, view, workspace};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -245,6 +247,26 @@ fn binding(kb: *mut wlr_keyboard, sym: u32, mods: u32) -> bool {
     true
 }
 
+/// Super+digit shows a workspace; Super+Shift+digit sends the focused window there.
+fn workspace_key(keycode: u32, mods: u32) -> bool {
+    const LOGO: u32 = wlr_keyboard_modifier_WLR_MODIFIER_LOGO;
+    const LOGO_SHIFT: u32 = LOGO | wlr_keyboard_modifier_WLR_MODIFIER_SHIFT;
+    let s = srv();
+    let Some(n) = workspace::of_keycode(keycode) else {
+        return false;
+    };
+    if n >= s.workspaces.list.len() {
+        return false;
+    }
+    match mods & config::BIND_MODS {
+        LOGO => workspace::switch(n),
+        LOGO_SHIFT if !s.focused.is_null() => view::send_to_workspace(s.focused, n),
+        LOGO_SHIFT => {}
+        _ => return false,
+    }
+    true
+}
+
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const DOUBLE_CLICK_MS: u32 = 400;
@@ -381,6 +403,9 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
                 let n = xkb_state_key_get_syms((*kb).xkb_state, (*ev).keycode + 8, &mut syms);
                 for i in 0..n.max(0) as usize {
                     handled |= binding(kb, *syms.add(i), mods);
+                }
+                if !handled {
+                    handled = workspace_key((*ev).keycode, mods);
                 }
             }
             if handled {

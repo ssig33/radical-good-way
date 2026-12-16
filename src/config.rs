@@ -6,6 +6,8 @@
 //!     font = Noto Sans
 //!     # title bar and border color of the focused window
 //!     active_color = #9b4dca
+//!     # number of workspaces, 1 to 10
+//!     workspaces = 4
 //!     # font families clients get for the generic names, most preferred first
 //!     sans-serif = Noto Sans, Noto Sans CJK JP, Noto Color Emoji
 //!     serif = Noto Serif, Noto Serif CJK JP
@@ -39,7 +41,11 @@ pub struct Config {
     pub serif: Vec<String>,
     pub monospace: Vec<String>,
     pub binds: Vec<Bind>,
+    pub workspaces: usize,
 }
+
+/// Super+1 .. Super+9 and Super+0 reach this many workspaces.
+pub const MAX_WORKSPACES: usize = 10;
 
 pub fn dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -117,6 +123,7 @@ impl Config {
             serif: Vec::new(),
             monospace: Vec::new(),
             binds: Vec::new(),
+            workspaces: 4,
         };
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
@@ -137,6 +144,10 @@ impl Config {
         match k {
             "scale" => match v.parse::<f64>() {
                 Ok(s) if s.is_finite() && s > 0.0 => self.scale = Some(s),
+                _ => return false,
+            },
+            "workspaces" => match v.parse::<usize>() {
+                Ok(n) if (1..=MAX_WORKSPACES).contains(&n) => self.workspaces = n,
                 _ => return false,
             },
             "font" if !v.is_empty() => self.font = v.to_string(),
@@ -183,7 +194,7 @@ mod tests {
     fn reads_every_setting() {
         let c = Config::parse(
             "# comment\n\n  scale = 1.5\nfont = Noto Sans\nactive_color = #ff8000\n\
-             sans-serif = A, B\nserif = C\nmonospace = D\nbind = Super+Return foot\n",
+             sans-serif = A, B\nserif = C\nmonospace = D\nbind = Super+Return foot\nworkspaces = 9\n",
         );
         assert_eq!(c.scale, Some(1.5));
         assert_eq!(c.font, "Noto Sans");
@@ -193,6 +204,7 @@ mod tests {
         assert_eq!(c.monospace, ["D"]);
         assert_eq!(c.binds.len(), 1);
         assert_eq!(c.binds[0].sym, XKB_KEY_Return);
+        assert_eq!(c.workspaces, 9);
     }
 
     #[test]
@@ -204,6 +216,16 @@ mod tests {
         assert_eq!(c.scale, Some(2.0));
         assert_eq!(c.active_color, parse_color("#123456").unwrap());
         assert_eq!(c.font, "X");
+    }
+
+    #[test]
+    fn workspaces_between_1_and_10() {
+        assert_eq!(Config::parse("workspaces = 1").workspaces, 1);
+        assert_eq!(Config::parse("workspaces = 10").workspaces, 10);
+        assert_eq!(Config::parse("workspaces = 6\nworkspaces = 0").workspaces, 6);
+        assert_eq!(Config::parse("workspaces = 6\nworkspaces = 11").workspaces, 6);
+        assert_eq!(Config::parse("workspaces = 6\nworkspaces = -1").workspaces, 6);
+        assert_eq!(Config::parse("workspaces = 6\nworkspaces = two").workspaces, 6);
     }
 
     #[test]

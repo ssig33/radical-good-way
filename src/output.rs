@@ -3,7 +3,7 @@
 
 use crate::ffi::*;
 use crate::listener::{Listeners, list_iter};
-use crate::{T_BACKDROP, layer, perf, srv, view};
+use crate::{T_BACKDROP, layer, perf, srv, view, workspace};
 use std::mem::offset_of;
 use std::ptr::null_mut;
 
@@ -210,6 +210,7 @@ fn new_output(wlr: *mut wlr_output) {
 
         let lo = wlr_output_layout_add_auto(s.output_layout, wlr);
         wlr_scene_output_layout_add_output(s.scene_layout, lo, (*o).scene_output);
+        workspace::output_added(wlr);
     }
     arrange_all();
     publish_config();
