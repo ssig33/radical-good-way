@@ -300,9 +300,9 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
         let kb = wlr_seat_get_keyboard(s.seat);
         let logo = !kb.is_null() && wlr_keyboard_get_modifiers(kb) & wlr_keyboard_modifier_WLR_MODIFIER_LOGO != 0;
 
-        // Super+drag moves (left button) or resizes (right button) any window.
+        // Super+drag moves (left button) or resizes (right button) any managed window.
         let target = match hit {
-            Hit::Surface(_, _, _, Owner::View(v)) | Hit::Frame(v, _) => v,
+            Hit::Surface(_, _, _, Owner::View(v)) | Hit::Frame(v, _) if !view::is_unmanaged(v) => v,
             _ => null_mut(),
         };
         if logo && !target.is_null() && (btn == BTN_LEFT || btn == BTN_RIGHT) {
