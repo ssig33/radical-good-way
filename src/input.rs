@@ -388,7 +388,9 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
                 wlr_input_method_keyboard_grab_v2_send_modifiers(grab, &mut (*kb).modifiers);
                 return;
             }
-            wlr_seat_set_keyboard(s.seat, kb);
+            if !ime::is_im_keyboard(kb) {
+                wlr_seat_set_keyboard(s.seat, kb);
+            }
             wlr_seat_keyboard_notify_modifiers(s.seat, &(*kb).modifiers);
         });
         (*ls).add(&mut (*kb).events.key, move |data| {
@@ -397,7 +399,8 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
             activity();
             let ev = data as *mut wlr_keyboard_key_event;
             let mut handled = false;
-            if (*ev).state == wl_keyboard_key_state_WL_KEYBOARD_KEY_STATE_PRESSED {
+            let pressed = (*ev).state == wl_keyboard_key_state_WL_KEYBOARD_KEY_STATE_PRESSED;
+            if pressed {
                 let mods = wlr_keyboard_get_modifiers(kb);
                 let mut syms: *const xkb_keysym_t = std::ptr::null();
                 let n = xkb_state_key_get_syms((*kb).xkb_state, (*ev).keycode + 8, &mut syms);
@@ -418,10 +421,19 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
                 wlr_input_method_keyboard_grab_v2_send_key(grab, (*ev).time_msec, (*ev).keycode, (*ev).state);
                 return;
             }
-            {
-                wlr_seat_set_keyboard(s.seat, kb);
-                wlr_seat_keyboard_notify_key(s.seat, (*ev).time_msec, (*ev).keycode, (*ev).state);
+            // A release reaches clients only if its press did.
+            let key = (*ev).keycode;
+            if pressed {
+                s.client_keys.push(key);
+            } else if let Some(i) = s.client_keys.iter().position(|&k| k == key) {
+                s.client_keys.swap_remove(i);
+            } else {
+                return;
             }
+            if !ime::is_im_keyboard(kb) {
+                wlr_seat_set_keyboard(s.seat, kb);
+            }
+            wlr_seat_keyboard_notify_key(s.seat, (*ev).time_msec, (*ev).keycode, (*ev).state);
         });
         (*ls).add(&mut (*dev).events.destroy, move |_| {
             let s = srv();
@@ -431,7 +443,9 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
             (*ls).unlink_all();
             crate::defer_drop(Box::from_raw(ls));
         });
-        wlr_seat_set_keyboard(s.seat, kb);
+        if !ime::is_im_keyboard(kb) {
+            wlr_seat_set_keyboard(s.seat, kb);
+        }
         s.keyboards += 1;
     }
 }

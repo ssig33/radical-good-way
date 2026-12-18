@@ -116,18 +116,33 @@ pub fn focus_changed(surface: *mut wlr_surface) {
                 if t == was_active {
                     deactivate();
                 }
-                wlr_text_input_v3_send_leave(t);
-                // Leaving ends what the client enabled. wlroots keeps it enabled and
-                // would report the next enable as a plain commit.
-                (*t).current_enabled = false;
+                leave(t);
             }
-            if !surface.is_null()
-                && (*t).focused_surface != surface
-                && client_of((*t).resource) == client_of((*surface).resource)
-            {
-                wlr_text_input_v3_send_enter(t, surface);
-            }
+            enter(t, surface);
         }
+    }
+}
+
+/// Tell `t` that `surface` has the focus, if it is its client's. Without an
+/// input method nobody is told: there is nothing to type through.
+unsafe fn enter(t: *mut wlr_text_input_v3, surface: *mut wlr_surface) {
+    unsafe {
+        if !r().im.is_null()
+            && !surface.is_null()
+            && (*t).focused_surface.is_null()
+            && client_of((*t).resource) == client_of((*surface).resource)
+        {
+            wlr_text_input_v3_send_enter(t, surface);
+        }
+    }
+}
+
+unsafe fn leave(t: *mut wlr_text_input_v3) {
+    unsafe {
+        wlr_text_input_v3_send_leave(t);
+        // Leaving ends what the client enabled. wlroots keeps it enabled and
+        // would report the next enable as a plain commit.
+        (*t).current_enabled = false;
     }
 }
 
@@ -148,7 +163,12 @@ fn new_text_input(t: *mut wlr_text_input_v3) {
                 send_state(t);
             }
         });
-        (*ls).add(&mut (*t).events.disable, move |_| deactivate());
+        // Another client's text input may be the active one by now.
+        (*ls).add(&mut (*t).events.disable, move |_| {
+            if !(*t).focused_surface.is_null() {
+                deactivate();
+            }
+        });
         (*ls).add(&mut (*t).events.destroy, move |_| {
             let was_active = t == active();
             r().inputs.retain(|&x| x != t);
@@ -158,10 +178,7 @@ fn new_text_input(t: *mut wlr_text_input_v3) {
             (*ls).unlink_all();
             crate::defer_drop(Box::from_raw(ls));
         });
-        let f = rl.focus;
-        if !f.is_null() && client_of((*t).resource) == client_of((*f).resource) {
-            wlr_text_input_v3_send_enter(t, f);
-        }
+        enter(t, rl.focus);
     }
 }
 
@@ -253,18 +270,26 @@ fn new_popup(pp: *mut wlr_input_popup_surface_v2) {
     }
 }
 
-/// The input method's keyboard grab, unless `kb` is the input method's own
-/// virtual keyboard (keys it sends back must reach the client).
-pub fn keyboard_grab(kb: *mut wlr_keyboard) -> *mut wlr_input_method_keyboard_grab_v2 {
-    let rl = r();
-    if rl.grab.is_null() {
-        return null_mut();
+/// Whether `kb` is the input method's own virtual keyboard.
+pub fn is_im_keyboard(kb: *mut wlr_keyboard) -> bool {
+    let im = r().im;
+    if im.is_null() {
+        return false;
     }
     unsafe {
         let vk = wlr_input_device_get_virtual_keyboard(&mut (*kb).base);
-        if !vk.is_null() && client_of((*vk).resource) == client_of((*rl.im).resource) {
-            return null_mut();
-        }
+        !vk.is_null() && client_of((*vk).resource) == client_of((*im).resource)
+    }
+}
+
+/// The input method's keyboard grab, while a text input has the focus and
+/// unless `kb` is the input method's own virtual keyboard (keys it sends
+/// back must reach the client).
+pub fn keyboard_grab(kb: *mut wlr_keyboard) -> *mut wlr_input_method_keyboard_grab_v2 {
+    let rl = r();
+    let focused = rl.inputs.iter().any(|&t| unsafe { !(*t).focused_surface.is_null() });
+    if rl.grab.is_null() || !focused || is_im_keyboard(kb) {
+        return null_mut();
     }
     rl.grab
 }
@@ -325,8 +350,18 @@ fn new_input_method(im: *mut wlr_input_method_v2) {
             rl.grab = null_mut();
             rl.grab_ls.unlink_all();
             rl.im_ls.unlink_all();
+            // Clients drop their preedit, and enable again once an input method is back.
+            for &t in &rl.inputs.clone() {
+                if !(*t).focused_surface.is_null() {
+                    leave(t);
+                }
+            }
             place_popups();
         });
+        let focus = rl.focus;
+        for &t in &rl.inputs.clone() {
+            enter(t, focus);
+        }
         let t = active();
         if !t.is_null() {
             wlr_input_method_v2_send_activate(im);

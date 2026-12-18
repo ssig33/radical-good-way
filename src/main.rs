@@ -98,6 +98,8 @@ pub struct Server {
     pub icons: icon::Cache,
     pub drag_icon: *mut wlr_scene_tree,
     pub keyboards: usize,
+    /// Keys whose press went to clients.
+    pub client_keys: Vec<u32>,
     pub workspaces: workspace::Workspaces,
     pub cfg: Config,
     pub ls: Listeners,
@@ -274,6 +276,7 @@ unsafe fn run(cfg: Config) {
             icons: icon::Cache::new(),
             drag_icon: null_mut(),
             keyboards: 0,
+            client_keys: Vec::new(),
             workspaces: workspace::Workspaces::new(),
             cfg,
             ls: Listeners::default(),
