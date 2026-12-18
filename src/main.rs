@@ -191,7 +191,6 @@ fn main() {
         );
     }
     let cfg = Config::load();
-    fonts::install(&cfg);
 
     unsafe { run(cfg) };
 }
@@ -334,6 +333,8 @@ unsafe fn run(cfg: Config) {
             eprintln!("radical-good-way: failed to start the backend");
             std::process::exit(1);
         }
+        // From here on nothing fails, so the file is always removed at exit.
+        fonts::install(&s.cfg);
         std::env::set_var("WAYLAND_DISPLAY", cstr(socket));
         std::env::set_var("XDG_CURRENT_DESKTOP", "radical-good-way:wlroots");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
