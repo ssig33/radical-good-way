@@ -401,11 +401,16 @@ pub fn set_output(v: *mut View, o: *mut output::Output) {
 }
 
 pub fn set_mode(v: *mut View, mode: Mode) {
+    if unsafe { (*v).mode } != mode {
+        end_grab_of(v);
+        change_mode(v, mode);
+    }
+}
+
+/// `set_mode` to another mode, leaving a grab on `v` going.
+fn change_mode(v: *mut View, mode: Mode) {
     unsafe {
         let old = (*v).mode;
-        if mode == old {
-            return;
-        }
         if mode == Mode::Full {
             (*v).restore = old;
         }
@@ -462,6 +467,9 @@ pub fn minimize(v: *mut View, on: bool) {
     unsafe {
         if (*v).minimized == on || !(*v).mapped {
             return;
+        }
+        if on {
+            end_grab_of(v);
         }
         (*v).minimized = on;
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, !on);
@@ -820,7 +828,7 @@ pub fn grab_motion() {
                 g.start = (*v).geom;
                 g.cx = cx;
                 g.cy = cy;
-                set_mode(v, Mode::Normal);
+                change_mode(v, Mode::Normal);
                 return;
             }
             (*v).geom.x = g.start.x + dx;
