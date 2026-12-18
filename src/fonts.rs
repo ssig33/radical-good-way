@@ -14,15 +14,27 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn alias(generic: &str, families: &[String]) -> String {
+/// Families that stand for a kind of font no generic name's list should replace.
+const OTHER_GENERICS: [&str; 3] = ["cursive", "fantasy", "math"];
+
+/// Put `families` before `generic` wherever a pattern has it. They bind strongly
+/// so that they win over the language, but still come after the family that
+/// was asked for.
+fn rule(generic: &str, families: &[String]) -> String {
     if families.is_empty() {
         return String::new();
     }
+    let others: String = OTHER_GENERICS
+        .iter()
+        .map(|g| format!("<test qual=\"all\" name=\"family\" compare=\"not_eq\"><string>{g}</string></test>"))
+        .collect();
     let fams: String = families
         .iter()
-        .map(|f| format!("<family>{}</family>", escape(f)))
+        .map(|f| format!("<string>{}</string>", escape(f)))
         .collect();
-    format!("  <alias binding=\"strong\"><family>{generic}</family><prefer>{fams}</prefer></alias>\n")
+    format!(
+        "  <match target=\"pattern\"><test qual=\"any\" name=\"family\"><string>{generic}</string></test>{others}<edit name=\"family\" mode=\"prepend\" binding=\"strong\">{fams}</edit></match>\n"
+    )
 }
 
 /// `next` is the fontconfig file that would have been read without ours.
@@ -30,15 +42,16 @@ fn generate(cfg: &Config, next: &str) -> String {
     let mut x = String::from(
         "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig>\n",
     );
-    // These come before the rest of the configuration, so they win over its preferences.
-    x += &alias("sans-serif", &cfg.sans_serif);
-    x += &alias("system-ui", &cfg.sans_serif);
-    x += &alias("serif", &cfg.serif);
-    x += &alias("monospace", &cfg.monospace);
-    x += &format!(
-        "  <include ignore_missing=\"yes\">{}</include>\n</fontconfig>\n",
-        escape(next)
-    );
+    x += &format!("  <include ignore_missing=\"yes\">{}</include>\n", escape(next));
+    // These come after the rest of the configuration: by then it has added the
+    // generic name to patterns that ask for a family (`Adwaita Sans` is
+    // `system-ui`), and an emoji font in a list does not turn the whole
+    // pattern into a request for emoji.
+    x += &rule("sans-serif", &cfg.sans_serif);
+    x += &rule("system-ui", &cfg.sans_serif);
+    x += &rule("serif", &cfg.serif);
+    x += &rule("monospace", &cfg.monospace);
+    x += "</fontconfig>\n";
     x
 }
 
@@ -78,25 +91,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listed_families_come_first_and_the_rest_is_included() {
+    fn listed_families_follow_the_included_configuration() {
         let x = generate(
             &Config::parse("sans-serif = A, B\nmonospace = M\n"),
             "/etc/fonts/fonts.conf",
         );
-        let sans = "<alias binding=\"strong\"><family>sans-serif</family><prefer><family>A</family><family>B</family></prefer></alias>";
-        let ui = "<alias binding=\"strong\"><family>system-ui</family><prefer><family>A</family><family>B</family></prefer></alias>";
-        let mono = "<alias binding=\"strong\"><family>monospace</family><prefer><family>M</family></prefer></alias>";
+        let rule = |generic: &str, fams: &str| {
+            format!(
+                "<test qual=\"any\" name=\"family\"><string>{generic}</string></test>\
+                 <test qual=\"all\" name=\"family\" compare=\"not_eq\"><string>cursive</string></test>\
+                 <test qual=\"all\" name=\"family\" compare=\"not_eq\"><string>fantasy</string></test>\
+                 <test qual=\"all\" name=\"family\" compare=\"not_eq\"><string>math</string></test>\
+                 <edit name=\"family\" mode=\"prepend\" binding=\"strong\">{fams}</edit>"
+            )
+        };
+        let sans = rule("sans-serif", "<string>A</string><string>B</string>");
+        let ui = rule("system-ui", "<string>A</string><string>B</string>");
+        let mono = rule("monospace", "<string>M</string>");
         let include = "<include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>";
-        assert!(x.contains(sans) && x.contains(ui) && x.contains(mono));
-        assert!(!x.contains("<family>serif</family>"));
-        assert!(x.find(sans).unwrap() < x.find(include).unwrap());
+        assert!(x.contains(&sans) && x.contains(&ui) && x.contains(&mono));
+        assert!(!x.contains("<string>serif</string>"));
+        assert!(x.find(include).unwrap() < x.find(&sans).unwrap());
         assert!(x.trim_end().ends_with("</fontconfig>"));
     }
 
     #[test]
     fn names_are_escaped() {
         let x = generate(&Config::parse("serif = A&B <C>\n"), "/tmp/a&b.conf");
-        assert!(x.contains("<family>A&amp;B &lt;C&gt;</family>"));
+        assert!(x.contains("<string>A&amp;B &lt;C&gt;</string>"));
         assert!(x.contains(">/tmp/a&amp;b.conf</include>"));
     }
 }

@@ -87,7 +87,7 @@ A `bind` line is the key, then the command, which is run with `/bin/sh -c`. The 
 
 ## Fonts
 
-When the configuration has a `sans-serif`, `serif` or `monospace` line, the compositor writes a fontconfig file to `$XDG_RUNTIME_DIR` at startup and exports it as `FONTCONFIG_FILE` to everything it starts. The file puts the listed families first for that generic name (`system-ui` follows `sans-serif`), then includes the fontconfig file that was in effect before (`FONTCONFIG_FILE` if it was set, otherwise `/etc/fonts/fonts.conf`). Without those lines, fontconfig is left alone.
+When the configuration has a `sans-serif`, `serif` or `monospace` line, the compositor writes a fontconfig file to `$XDG_RUNTIME_DIR` at startup and exports it as `FONTCONFIG_FILE` to everything it starts. The file includes the fontconfig file that was in effect before (`FONTCONFIG_FILE` if it was set, otherwise `/etc/fonts/fonts.conf`), then puts the listed families first for that generic name (`system-ui` follows `sans-serif`). A font that is asked for by its own name falls back to them as well. Without those lines, fontconfig is left alone.
 
 ## External tools
 
