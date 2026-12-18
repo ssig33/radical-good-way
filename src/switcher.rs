@@ -42,6 +42,7 @@ pub fn next(kb: *mut wlr_keyboard, modifier: u32) {
     if !layer::exclusive_focus() {
         input::keyboard_clear();
     }
+    s.icons.refresh();
     unsafe {
         let tree = wlr_scene_tree_create(s.trees[T_SWITCHER]);
         let rect = |color: [f32; 4]| wlr_scene_rect_create(tree, 0, 0, color.as_ptr());
@@ -91,8 +92,10 @@ fn draw(sw: &Switcher) {
             sw.selected,
             ((a.height - 2 * deco::BORDER) / deco::TITLE_H).max(1) as usize,
         );
+        let icon_px = (deco::ICON as f64 * sw.scale).round() as i32;
         let rows: Vec<deco::Row> = shown
             .map(|i| deco::Row {
+                icon: view::icon(sw.views[i], icon_px),
                 text: view::label(sw.views[i]),
                 selected: i == sw.selected,
                 dim: view::is_minimized(sw.views[i]),

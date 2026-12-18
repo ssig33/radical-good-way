@@ -15,6 +15,7 @@ mod ffi {
 mod config;
 mod deco;
 mod fonts;
+mod icon;
 mod ime;
 mod input;
 mod layer;
@@ -93,6 +94,8 @@ pub struct Server {
     pub focused_layer: *mut layer::LayerSurface,
     /// The Alt+Tab list, while it is up.
     pub switcher: Option<switcher::Switcher>,
+    /// Application icons for the Alt+Tab list.
+    pub icons: icon::Cache,
     pub drag_icon: *mut wlr_scene_tree,
     pub keyboards: usize,
     pub workspaces: workspace::Workspaces,
@@ -269,6 +272,7 @@ unsafe fn run(cfg: Config) {
             focused: null_mut(),
             focused_layer: null_mut(),
             switcher: None,
+            icons: icon::Cache::new(),
             drag_icon: null_mut(),
             keyboards: 0,
             workspaces: workspace::Workspaces::new(),

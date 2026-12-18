@@ -110,7 +110,7 @@ X11 programs run through Xwayland, which is started when the first one connects.
 
 ```
 # plus a Rust toolchain (rustup or the rust package)
-sudo pacman -S --needed clang wlroots0.20 wlr-protocols xorg-xwayland
+sudo pacman -S --needed clang librsvg wlroots0.20 wlr-protocols xorg-xwayland
 cargo build --release
 ./target/release/radical-good-way    # from a TTY
 ```

@@ -5,6 +5,9 @@
 use crate::ffi::*;
 use crate::perf;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::path::Path;
+use std::ptr::null_mut;
+use std::rc::Rc;
 
 pub const TITLE_H: i32 = 28;
 pub const BORDER: i32 = 1;
@@ -14,6 +17,8 @@ pub const INACTIVE_FG: [f64; 3] = [0.45, 0.45, 0.45];
 /// Minimized windows in the window list.
 const DIM_FG: [f64; 3] = [0.68, 0.68, 0.68];
 pub const INACTIVE_BORDER: [f32; 4] = [0.65, 0.65, 0.65, 1.0];
+/// Application icons in the window list.
+pub const ICON: i32 = 20;
 const CLOSE_HOVER: [f64; 3] = [0.91, 0.07, 0.14];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +51,33 @@ unsafe extern "C" {
     fn cairo_line_to(cr: *mut cairo_t, x: f64, y: f64);
     fn cairo_set_line_width(cr: *mut cairo_t, w: f64);
     fn cairo_stroke(cr: *mut cairo_t);
+    fn cairo_image_surface_create_from_png(path: *const c_char) -> *mut cairo_surface_t;
+    fn cairo_image_surface_get_width(s: *mut cairo_surface_t) -> c_int;
+    fn cairo_image_surface_get_height(s: *mut cairo_surface_t) -> c_int;
+    fn cairo_set_source_surface(cr: *mut cairo_t, s: *mut cairo_surface_t, x: f64, y: f64);
+    fn cairo_paint_with_alpha(cr: *mut cairo_t, alpha: f64);
+    fn cairo_save(cr: *mut cairo_t);
+    fn cairo_restore(cr: *mut cairo_t);
+    fn cairo_identity_matrix(cr: *mut cairo_t);
+}
+
+#[repr(C)]
+struct RsvgRectangle {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[link(name = "rsvg-2")]
+unsafe extern "C" {
+    fn rsvg_handle_new_from_file(path: *const c_char, error: *mut *mut c_void) -> *mut c_void;
+    fn rsvg_handle_render_document(
+        h: *mut c_void,
+        cr: *mut cairo_t,
+        viewport: *const RsvgRectangle,
+        error: *mut *mut c_void,
+    ) -> c_int;
 }
 
 #[link(name = "pangocairo-1.0")]
@@ -194,7 +226,7 @@ pub fn render(st: &TitleState, font: &str, active_color: [f32; 4]) -> *mut wlr_b
         // Title.
         let text_w = (w - 3 * BUTTON_W - 20).max(0);
         if text_w > 0 && !st.title.is_empty() {
-            draw_text(cr, &st.title, font, 0, text_w, fg);
+            draw_text(cr, &st.title, font, 10, 0, text_w, fg);
         }
 
         cairo_destroy(cr);
@@ -202,9 +234,9 @@ pub fn render(st: &TitleState, font: &str, active_color: [f32; 4]) -> *mut wlr_b
     }
 }
 
-/// One line of text, starting 10 px from the left, in the `TITLE_H` high row at `y`.
+/// One line of text, starting at `x`, in the `TITLE_H` high row at `y`.
 /// Pango picks the direction from the text, so Arabic aligns right.
-unsafe fn draw_text(cr: *mut cairo_t, text: &str, font: &str, y: i32, width: i32, color: [f64; 3]) {
+unsafe fn draw_text(cr: *mut cairo_t, text: &str, font: &str, x: i32, y: i32, width: i32, color: [f64; 3]) {
     unsafe {
         let layout = pango_cairo_create_layout(cr);
         let desc = CString::new(format!("{font} 10")).unwrap_or_default();
@@ -218,7 +250,7 @@ unsafe fn draw_text(cr: *mut cairo_t, text: &str, font: &str, y: i32, width: i32
         let (mut _tw, mut th) = (0, 0);
         pango_layout_get_pixel_size(layout, &mut _tw, &mut th);
         cairo_set_source_rgba(cr, color[0], color[1], color[2], 1.0);
-        cairo_move_to(cr, 10.0, (y + (TITLE_H - th) / 2) as f64);
+        cairo_move_to(cr, x as f64, (y + (TITLE_H - th) / 2) as f64);
         pango_cairo_show_layout(cr, layout);
         g_object_unref(layout);
     }
@@ -236,8 +268,63 @@ unsafe fn into_buffer(surface: *mut cairo_surface_t, pw: i32, ph: i32) -> *mut w
     }
 }
 
+/// An application icon, drawn at the pixel size it is shown at.
+pub struct Icon(*mut cairo_surface_t);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { cairo_surface_destroy(self.0) };
+    }
+}
+
+impl Icon {
+    /// Load an SVG or PNG file, fitted into a square of `px` pixels.
+    pub fn load(path: &Path, px: i32) -> Option<Icon> {
+        let _t = perf::span("icon.load");
+        let file = CString::new(path.to_str()?).ok()?;
+        let size = px as f64;
+        unsafe {
+            let icon = Icon(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, px, px));
+            let cr = cairo_create(icon.0);
+            let ok = if path.extension().is_some_and(|e| e == "svg") {
+                let svg = rsvg_handle_new_from_file(file.as_ptr(), null_mut());
+                let viewport = RsvgRectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: size,
+                    height: size,
+                };
+                let ok = !svg.is_null() && rsvg_handle_render_document(svg, cr, &viewport, null_mut()) != 0;
+                if !svg.is_null() {
+                    g_object_unref(svg);
+                }
+                ok
+            } else {
+                let png = cairo_image_surface_create_from_png(file.as_ptr());
+                // A file that cannot be read gives a surface of size 0.
+                let (w, h) = (
+                    cairo_image_surface_get_width(png) as f64,
+                    cairo_image_surface_get_height(png) as f64,
+                );
+                let ok = w > 0.0 && h > 0.0;
+                if ok {
+                    let k = size / w.max(h);
+                    cairo_scale(cr, k, k);
+                    cairo_set_source_surface(cr, png, (size / k - w) / 2.0, (size / k - h) / 2.0);
+                    cairo_paint(cr);
+                }
+                cairo_surface_destroy(png);
+                ok
+            };
+            cairo_destroy(cr);
+            ok.then_some(icon)
+        }
+    }
+}
+
 /// A line of the window list.
 pub struct Row {
+    pub icon: Option<Rc<Icon>>,
     pub text: String,
     pub selected: bool,
     pub dim: bool,
@@ -269,8 +356,19 @@ pub fn render_list(rows: &[Row], width: i32, scale: f64, font: &str, active_colo
             } else {
                 INACTIVE_FG
             };
-            if width > 20 && !row.text.is_empty() {
-                draw_text(cr, &row.text, font, y, width - 20, fg);
+            let pad = (TITLE_H - ICON) / 2;
+            if let Some(icon) = &row.icon {
+                let device = |v: i32| (v as f64 * scale).round();
+                cairo_save(cr);
+                cairo_identity_matrix(cr);
+                cairo_set_source_surface(cr, icon.0, device(10), device(y + pad));
+                cairo_paint_with_alpha(cr, if row.dim && !row.selected { 0.5 } else { 1.0 });
+                cairo_restore(cr);
+            }
+            // Titles line up whether or not a row has an icon.
+            let x = 10 + ICON + 8;
+            if width > x + 10 && !row.text.is_empty() {
+                draw_text(cr, &row.text, font, x, y, width - x - 10, fg);
             }
         }
         cairo_destroy(cr);
