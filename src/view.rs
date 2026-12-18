@@ -781,6 +781,7 @@ pub fn start_grab(v: *mut View, edges: u32) {
         if (*v).mode == Mode::Full || (edges != 0 && (*v).mode != Mode::Normal) {
             return;
         }
+        end_grab();
         if edges != 0 {
             (*v).resize_edges = edges;
             (*v).geom = (*v).shown;
