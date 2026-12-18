@@ -1007,6 +1007,10 @@ fn unmap(v: *mut View) {
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, false);
         s.views.retain(|&x| x != v);
         switcher::remove(v);
+        if s.hovered == v {
+            s.hovered = null_mut();
+            (*v).hover = None;
+        }
         (*v).foreign_ls.unlink_all();
         (*v).foreign_ls = Listeners::default();
         if !(*v).foreign.is_null() {
