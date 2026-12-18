@@ -38,6 +38,24 @@ pub fn find(wlr: *mut wlr_output) -> *mut Output {
         .unwrap_or(null_mut())
 }
 
+/// Whether `o` still exists and is turned on.
+pub fn is_on(o: *mut Output) -> bool {
+    let s = srv();
+    s.outputs.contains(&o) && unsafe { !wlr_output_layout_get(s.output_layout, (*o).wlr).is_null() }
+}
+
+/// Move windows whose output is gone or turned off to one that is on. With none
+/// on, they have no output until this runs again.
+fn reassign_windows() {
+    let s = srv();
+    let on = s.outputs.iter().copied().find(|&o| is_on(o)).unwrap_or(null_mut());
+    for &v in &s.views {
+        if !is_on(unsafe { (*v).output }) {
+            view::set_output(v, on);
+        }
+    }
+}
+
 /// The output under the cursor, or any output.
 pub fn at_cursor() -> *mut Output {
     let s = srv();
@@ -136,18 +154,7 @@ unsafe fn apply_config(config: *mut wlr_output_configuration_v1, test_only: bool
                     wlr_output_layout_remove(s.output_layout, st.output);
                 }
             }
-            // Windows on outputs that were turned off move to one that is on.
-            let on = s
-                .outputs
-                .iter()
-                .copied()
-                .find(|&o| !wlr_output_layout_get(s.output_layout, (*o).wlr).is_null());
-            for &v in &s.views {
-                let vo = (*v).output;
-                if !vo.is_null() && wlr_output_layout_get(s.output_layout, (*vo).wlr).is_null() {
-                    (*v).output = on.unwrap_or(null_mut());
-                }
-            }
+            reassign_windows();
         }
         if ok {
             wlr_output_configuration_v1_send_succeeded(config);
@@ -212,6 +219,7 @@ fn new_output(wlr: *mut wlr_output) {
         wlr_scene_output_layout_add_output(s.scene_layout, lo, (*o).scene_output);
         workspace::output_added(wlr);
     }
+    reassign_windows();
     arrange_all();
     publish_config();
 }
@@ -225,12 +233,7 @@ fn destroy(o: *mut Output) {
         }
         wlr_scene_node_destroy(&mut (*(*o).backdrop).node);
         s.outputs.retain(|&x| x != o);
-        let fallback = s.outputs.first().copied().unwrap_or(null_mut());
-        for &v in &s.views {
-            if (*v).output == o {
-                (*v).output = fallback;
-            }
-        }
+        reassign_windows();
         crate::defer_drop(Box::from_raw(o));
     }
     arrange_all();

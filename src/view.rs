@@ -381,6 +381,18 @@ pub fn place(v: *mut View) {
     }
 }
 
+/// Assign `v` to an output, or to none (null). `place` lays it out there.
+pub fn set_output(v: *mut View, o: *mut output::Output) {
+    unsafe {
+        (*v).output = o;
+        // `place` does nothing without an output, so leave the old one here.
+        if o.is_null() && !(*v).foreign_output.is_null() {
+            wlr_foreign_toplevel_handle_v1_output_leave((*v).foreign, (*v).foreign_output);
+            (*v).foreign_output = null_mut();
+        }
+    }
+}
+
 pub fn set_mode(v: *mut View, mode: Mode) {
     unsafe {
         let old = (*v).mode;
@@ -515,6 +527,10 @@ pub fn focus(v: *mut View) {
         if !(*v).mapped {
             return;
         }
+        if (*v).unmanaged {
+            focus_unmanaged(v);
+            return;
+        }
         let revealed = !visible(v);
         if revealed {
             workspace::reveal((*v).ws);
@@ -542,6 +558,18 @@ pub fn focus(v: *mut View) {
         }
         s.focused_layer = null_mut();
         input::keyboard_enter(surface(v));
+    }
+}
+
+/// Give an override-redirect window the keyboard if it wants it. It never
+/// becomes the active window.
+fn focus_unmanaged(v: *mut View) {
+    unsafe {
+        if let Shell::X11(x) = (*v).shell
+            && wlr_xwayland_surface_override_redirect_wants_focus(x)
+        {
+            input::keyboard_enter((*x).surface);
+        }
     }
 }
 
@@ -577,7 +605,7 @@ pub fn send_to_workspace(v: *mut View, n: usize) {
         if n >= s.workspaces.list.len() || (*v).ws == n {
             return;
         }
-        cancel_grab_of(v);
+        end_grab_of(v);
         switcher::remove(v);
         (*v).ws = n;
         place(v);
@@ -610,6 +638,10 @@ pub fn label(v: *mut View) -> String {
 /// The application's icon, `px` pixels large.
 pub fn icon(v: *mut View, px: i32) -> Option<Rc<deco::Icon>> {
     srv().icons.get(title(v).1, px)
+}
+
+pub fn is_unmanaged(v: *mut View) -> bool {
+    unsafe { (*v).unmanaged }
 }
 
 pub fn is_minimized(v: *mut View) -> bool {
@@ -828,10 +860,10 @@ pub fn end_grab() {
     }
 }
 
-fn cancel_grab_of(v: *mut View) {
-    let s = srv();
-    if s.grab.as_ref().is_some_and(|g| g.view == v) {
-        s.grab = None;
+/// End the current grab if it is on `v`.
+fn end_grab_of(v: *mut View) {
+    if srv().grab.as_ref().is_some_and(|g| g.view == v) {
+        end_grab();
     }
 }
 
@@ -883,7 +915,8 @@ fn map(v: *mut View, parent: *mut View) {
         (*v).mapped = true;
         (*v).minimized = false;
         (*v).ws = s.workspaces.current;
-        if (*v).output.is_null() {
+        // The output may have gone away or been turned off since it was chosen.
+        if !output::is_on((*v).output) {
             (*v).output = output::at_cursor();
         }
         if (*v).output.is_null() {
@@ -892,10 +925,8 @@ fn map(v: *mut View, parent: *mut View) {
         if (*v).unmanaged {
             if let Shell::X11(x) = (*v).shell {
                 wlr_scene_node_set_position(&mut (*(*v).tree).node, (*x).x as i32, (*x).y as i32);
-                if wlr_xwayland_surface_override_redirect_wants_focus(x) {
-                    input::keyboard_enter((*x).surface);
-                }
             }
+            focus_unmanaged(v);
             return;
         }
         initial_geom(v, parent);
@@ -938,7 +969,7 @@ fn unmap(v: *mut View) {
     let s = srv();
     unsafe {
         (*v).mapped = false;
-        cancel_grab_of(v);
+        end_grab_of(v);
         if (*v).unmanaged {
             return;
         }
@@ -975,7 +1006,6 @@ fn update_title(v: *mut View) {
 
 fn destroy(v: *mut View) {
     unsafe {
-        cancel_grab_of(v);
         (*v).ls.unlink_all();
         (*v).surface_ls.unlink_all();
         (*v).foreign_ls.unlink_all();
