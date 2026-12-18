@@ -62,6 +62,8 @@ pub struct View {
     /// Edges being dragged during an interactive resize.
     resize_edges: u32,
     minimized: bool,
+    /// Mapped while there was no output: `geom` is chosen once there is one.
+    unplaced: bool,
     hover: Option<Button>,
     pub output: *mut output::Output,
     /// Index into `Server::workspaces`.
@@ -94,6 +96,7 @@ impl View {
             shown: wlr_box::default(),
             resize_edges: 0,
             minimized: false,
+            unplaced: false,
             hover: None,
             output: null_mut(),
             ws: 0,
@@ -267,6 +270,10 @@ pub fn place(v: *mut View) {
     unsafe {
         if !(*v).mapped || (*v).unmanaged || (*v).output.is_null() {
             return;
+        }
+        if (*v).unplaced {
+            (*v).unplaced = false;
+            initial_geom(v, null_mut());
         }
         let o = &*(*v).output;
         let (b, t) = extents(v);
@@ -919,9 +926,6 @@ fn map(v: *mut View, parent: *mut View) {
         if !output::is_on((*v).output) {
             (*v).output = output::at_cursor();
         }
-        if (*v).output.is_null() {
-            return;
-        }
         if (*v).unmanaged {
             if let Shell::X11(x) = (*v).shell {
                 wlr_scene_node_set_position(&mut (*(*v).tree).node, (*x).x as i32, (*x).y as i32);
@@ -929,7 +933,10 @@ fn map(v: *mut View, parent: *mut View) {
             focus_unmanaged(v);
             return;
         }
-        initial_geom(v, parent);
+        (*v).unplaced = (*v).output.is_null();
+        if !(*v).unplaced {
+            initial_geom(v, parent);
+        }
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, true);
         s.views.insert(0, v);
 
