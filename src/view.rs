@@ -588,6 +588,18 @@ fn focus_unmanaged(v: *mut View) {
     }
 }
 
+/// Give the keyboard back to the focused layer surface or window.
+fn refocus() {
+    let s = srv();
+    if !s.focused_layer.is_null() {
+        layer::focus(s.focused_layer);
+    } else if !s.focused.is_null() {
+        input::keyboard_enter(surface(s.focused));
+    } else {
+        input::keyboard_clear();
+    }
+}
+
 /// Take the focus from the focused window without giving it to another.
 pub fn unfocus() {
     let s = srv();
@@ -987,6 +999,9 @@ fn unmap(v: *mut View) {
         (*v).mapped = false;
         end_grab_of(v);
         if (*v).unmanaged {
+            if (*s.seat).keyboard_state.focused_surface == surface(v) {
+                refocus();
+            }
             return;
         }
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, false);
