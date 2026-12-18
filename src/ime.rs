@@ -117,6 +117,9 @@ pub fn focus_changed(surface: *mut wlr_surface) {
                     deactivate();
                 }
                 wlr_text_input_v3_send_leave(t);
+                // Leaving ends what the client enabled. wlroots keeps it enabled and
+                // would report the next enable as a plain commit.
+                (*t).current_enabled = false;
             }
             if !surface.is_null()
                 && (*t).focused_surface != surface
