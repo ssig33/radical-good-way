@@ -10,6 +10,7 @@ use crate::listener::Listeners;
 use crate::{T_UNMANAGED, Tag, cstr, input, layer, output, perf, srv, switcher, workspace};
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 /// Invisible margin outside a window's frame where its edges can be grabbed.
 const RESIZE_MARGIN: i32 = 6;
@@ -604,6 +605,11 @@ pub fn frame_box(v: *mut View) -> wlr_box {
 pub fn label(v: *mut View) -> String {
     let (t, a) = title(v);
     if t.is_empty() { a } else { t }
+}
+
+/// The application's icon, `px` pixels large.
+pub fn icon(v: *mut View, px: i32) -> Option<Rc<deco::Icon>> {
+    srv().icons.get(title(v).1, px)
 }
 
 pub fn is_minimized(v: *mut View) -> bool {

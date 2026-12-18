@@ -25,6 +25,7 @@ Every change has to fit these. When a change would break one of them, ask first.
 | `src/view.rs` | windows (xdg-shell and Xwayland), placement, focus, move/resize grabs, frame hit-testing |
 | `src/deco.rs` | title bar and window list rendering with cairo and Pango into a `wlr_buffer` |
 | `src/switcher.rs` | window list and outline shown during Alt+Tab |
+| `src/icon.rs` | application icons for the window list: lookup through desktop files and the hicolor theme, cache |
 | `src/workspace.rs` | workspaces: per-workspace scene trees, switching, ext-workspace-v1 |
 | `src/layer.rs` | layer-shell |
 | `src/input.rs` | keyboards, pointer, key bindings, pointer hit-testing |
@@ -49,7 +50,7 @@ cargo build --release
 cargo test
 ```
 
-Needs clang, wlroots0.20, wlr-protocols, pango and cairo. `cargo fmt` uses `rustfmt.toml`.
+Needs clang, wlroots0.20, wlr-protocols, pango, cairo and librsvg. `cargo fmt` uses `rustfmt.toml`.
 
 ## Trying it without a display
 
