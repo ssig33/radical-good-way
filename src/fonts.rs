@@ -5,10 +5,11 @@
 //! they only need fonts that actually cover the script.
 
 use crate::config::Config;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-static PATH: OnceLock<PathBuf> = OnceLock::new();
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -55,7 +56,17 @@ fn generate(cfg: &Config, next: &str) -> String {
     x
 }
 
+/// The file's name. It follows from the content, so that a compositor started
+/// again with the same configuration writes the same file, and programs that
+/// outlive a compositor keep a `FONTCONFIG_FILE` that exists.
+fn file_name(content: &str) -> String {
+    let mut h = DefaultHasher::new();
+    content.hash(&mut h);
+    format!("radical-good-way-fonts-{:016x}.conf", h.finish())
+}
+
 /// Write the file and point `FONTCONFIG_FILE` at it for everything we spawn.
+/// It stays when the compositor exits.
 pub fn install(cfg: &Config) {
     if cfg.sans_serif.is_empty() && cfg.serif.is_empty() && cfg.monospace.is_empty() {
         return;
@@ -64,11 +75,18 @@ pub fn install(cfg: &Config) {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let path = dir.join(format!("radical-good-way-{}-fonts.conf", std::process::id()));
-    match std::fs::write(&path, generate(cfg, &next)) {
+    let content = generate(cfg, &next);
+    let path = dir.join(file_name(&content));
+    // Programs may be reading the file a previous compositor wrote.
+    let written = std::fs::read_to_string(&path).is_ok_and(|old| old == content);
+    match if written {
+        Ok(())
+    } else {
+        std::fs::write(&path, content)
+    } {
         Ok(()) => {
             unsafe { std::env::set_var("FONTCONFIG_FILE", &path) };
-            let _ = PATH.set(path);
+            INSTALLED.store(true, Ordering::Relaxed);
         }
         Err(e) => eprintln!("radical-good-way: cannot write {}: {e}", path.display()),
     }
@@ -76,14 +94,7 @@ pub fn install(cfg: &Config) {
 
 /// Whether `install` exported a file.
 pub fn installed() -> bool {
-    PATH.get().is_some()
-}
-
-/// Delete the file `install` wrote.
-pub fn remove() {
-    if let Some(p) = PATH.get() {
-        let _ = std::fs::remove_file(p);
-    }
+    INSTALLED.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -113,6 +124,12 @@ mod tests {
         assert!(!x.contains("<string>serif</string>"));
         assert!(x.find(include).unwrap() < x.find(&sans).unwrap());
         assert!(x.trim_end().ends_with("</fontconfig>"));
+    }
+
+    #[test]
+    fn file_is_named_after_its_content() {
+        assert_eq!(file_name("a"), file_name("a"));
+        assert_ne!(file_name("a"), file_name("b"));
     }
 
     #[test]

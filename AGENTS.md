@@ -65,7 +65,7 @@ Point `XDG_CONFIG_HOME` at a scratch directory with its own `radical-good-way/au
 - `wlrctl pointer move` / `click` moves and clicks the pointer. Dragging needs a small client of wlr-virtual-pointer that sends button down, motion and button up.
 - `wlr-randr` and `wlopm` exercise output management and output power.
 
-When the config lists font families, children of the compositor get `FONTCONFIG_FILE`; clients started by hand need it set to `$XDG_RUNTIME_DIR/radical-good-way-<pid>-fonts.conf` to render the same way.
+When the config lists font families, children of the compositor get `FONTCONFIG_FILE`; clients started by hand need it set to the same file, `$XDG_RUNTIME_DIR/radical-good-way-fonts-<hash of its content>.conf`, to render the same way. The file is not removed at exit, so programs that outlive the compositor keep a path that exists.
 
 When stopping a test instance, kill it by PID. A pattern that matches the binary's path also matches the user's real session.
 
