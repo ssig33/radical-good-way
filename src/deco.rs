@@ -1,4 +1,4 @@
-//! Server-side title bars and the window list, drawn with cairo and Pango (so titles in Arabic,
+//! Server-side title bars, the window list and the window menu, drawn with cairo and Pango (so titles in Arabic,
 //! Japanese, ... are shaped and laid out right-to-left where needed) into a
 //! `wlr_buffer` that the scene shows.
 
@@ -322,7 +322,7 @@ impl Icon {
     }
 }
 
-/// A line of the window list.
+/// A line of the window list or the window menu.
 pub struct Row {
     pub icon: Option<Rc<Icon>>,
     pub text: String,
@@ -330,8 +330,16 @@ pub struct Row {
     pub dim: bool,
 }
 
-/// Draw the window list, `TITLE_H` per row. The caller owns the buffer as with `render`.
-pub fn render_list(rows: &[Row], width: i32, scale: f64, font: &str, active_color: [f32; 4]) -> *mut wlr_buffer {
+/// Draw the window list or the window menu, `TITLE_H` per row, with a column for icons
+/// if `icons`. The caller owns the buffer as with `render`.
+pub fn render_list(
+    rows: &[Row],
+    width: i32,
+    scale: f64,
+    font: &str,
+    active_color: [f32; 4],
+    icons: bool,
+) -> *mut wlr_buffer {
     let (pw, ph) = (
         (width as f64 * scale).ceil() as i32,
         ((rows.len() as i32 * TITLE_H) as f64 * scale).ceil() as i32,
@@ -366,7 +374,7 @@ pub fn render_list(rows: &[Row], width: i32, scale: f64, font: &str, active_colo
                 cairo_restore(cr);
             }
             // Titles line up whether or not a row has an icon.
-            let x = 10 + ICON + 8;
+            let x = if icons { 10 + ICON + 8 } else { 10 };
             if width > x + 10 && !row.text.is_empty() {
                 draw_text(cr, &row.text, font, x, y, width - x - 10, fg);
             }

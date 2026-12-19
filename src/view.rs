@@ -7,7 +7,7 @@
 use crate::deco::{self, BORDER, Button, TITLE_H, TitleState};
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_UNMANAGED, Tag, cstr, input, layer, output, perf, srv, switcher, workspace};
+use crate::{T_UNMANAGED, Tag, cstr, input, layer, menu, output, perf, srv, switcher, workspace};
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -67,7 +67,7 @@ pub struct View {
     hover: Option<Button>,
     pub output: *mut output::Output,
     /// Index into `Server::workspaces`.
-    ws: usize,
+    pub ws: usize,
     mapped: bool,
     /// Override-redirect X11 window (menus, tooltips): not managed at all.
     unmanaged: bool,
@@ -965,8 +965,14 @@ fn map(v: *mut View, parent: *mut View) {
         (*v).foreign = f;
         (*v).foreign_output = null_mut();
         update_title(v);
-        (*v).foreign_ls
-            .add(&mut (*f).events.request_activate, move |_| focus(v));
+        (*v).foreign_ls.add(&mut (*f).events.request_activate, move |_| {
+            // Panels have no request for a menu, so a right click that activates asks for ours.
+            if input::take_panel_right_click() {
+                menu::open(v);
+            } else {
+                focus(v);
+            }
+        });
         (*v).foreign_ls.add(&mut (*f).events.request_close, move |_| close(v));
         (*v).foreign_ls.add(&mut (*f).events.request_minimize, move |data| {
             let ev = data as *mut wlr_foreign_toplevel_handle_v1_minimized_event;
@@ -1007,6 +1013,7 @@ fn unmap(v: *mut View) {
         wlr_scene_node_set_enabled(&mut (*(*v).tree).node, false);
         s.views.retain(|&x| x != v);
         switcher::remove(v);
+        menu::remove(v);
         if s.hovered == v {
             s.hovered = null_mut();
             (*v).hover = None;
@@ -1113,7 +1120,8 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
                     t,
                     wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                         | wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE
-                        | wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE,
+                        | wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE
+                        | wlr_xdg_toplevel_wm_capabilities_WLR_XDG_TOPLEVEL_WM_CAPABILITIES_WINDOW_MENU,
                 );
                 if !(*v).xdg_deco.is_null() {
                     set_deco_mode(v, (*v).xdg_deco);
@@ -1174,6 +1182,11 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
             let ev = data as *mut wlr_xdg_toplevel_resize_event;
             if (*v).mapped && (*srv().seat).pointer_state.button_count > 0 {
                 start_grab(v, (*ev).edges);
+            }
+        });
+        (*v).ls.add(&mut (*t).events.request_show_window_menu, move |_| {
+            if (*v).mapped {
+                menu::open(v);
             }
         });
         (*v).ls.add(&mut (*t).events.set_title, move |_| update_title(v));

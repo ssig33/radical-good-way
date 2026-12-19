@@ -20,6 +20,7 @@ mod ime;
 mod input;
 mod layer;
 mod listener;
+mod menu;
 mod output;
 mod perf;
 mod switcher;
@@ -81,6 +82,8 @@ pub struct Server {
     pub eaten_buttons: u32,
     /// Last click on a title bar, for double clicks.
     pub last_title_click: (u32, *mut view::View),
+    /// When the right button last went down or up in a click on a layer surface.
+    pub panel_click: Option<u32>,
     pub seat: *mut wlr_seat,
     pub foreign_mgr: *mut wlr_foreign_toplevel_manager_v1,
     pub output_mgr: *mut wlr_output_manager_v1,
@@ -94,6 +97,8 @@ pub struct Server {
     pub focused_layer: *mut layer::LayerSurface,
     /// The Alt+Tab list, while it is up.
     pub switcher: Option<switcher::Switcher>,
+    /// The window menu, while it is up.
+    pub menu: Option<menu::Menu>,
     /// Application icons for the Alt+Tab list.
     pub icons: icon::Cache,
     pub drag_icon: *mut wlr_scene_tree,
@@ -262,6 +267,7 @@ unsafe fn run(cfg: Config) {
             pressed: None,
             eaten_buttons: 0,
             last_title_click: (0, null_mut()),
+            panel_click: None,
             seat,
             foreign_mgr: wlr_foreign_toplevel_manager_v1_create(display),
             output_mgr: wlr_output_manager_v1_create(display),
@@ -273,6 +279,7 @@ unsafe fn run(cfg: Config) {
             focused: null_mut(),
             focused_layer: null_mut(),
             switcher: None,
+            menu: None,
             icons: icon::Cache::new(),
             drag_icon: null_mut(),
             keyboards: 0,

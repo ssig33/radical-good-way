@@ -5,7 +5,7 @@
 
 use crate::ffi::*;
 use crate::listener::list_iter;
-use crate::{T_FULLSCREEN, T_WINDOWS, input, perf, srv, switcher, view};
+use crate::{T_FULLSCREEN, T_WINDOWS, input, menu, perf, srv, switcher, view};
 use std::ffi::CString;
 use std::mem::offset_of;
 use std::ptr::null_mut;
@@ -35,6 +35,7 @@ impl Workspaces {
 
 /// Turn workspace `n` on and the current one off, without touching focus.
 fn show(n: usize) {
+    menu::close();
     let ws = &mut srv().workspaces;
     unsafe {
         let old = &ws.list[ws.current];

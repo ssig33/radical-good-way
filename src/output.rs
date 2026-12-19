@@ -3,7 +3,7 @@
 
 use crate::ffi::*;
 use crate::listener::{Listeners, list_iter};
-use crate::{T_BACKDROP, layer, perf, srv, view, workspace};
+use crate::{T_BACKDROP, layer, menu, perf, srv, view, workspace};
 use std::mem::offset_of;
 use std::ptr::null_mut;
 
@@ -102,6 +102,7 @@ pub fn arrange(o: *mut Output) {
 }
 
 pub fn arrange_all() {
+    menu::close();
     for o in srv().outputs.clone() {
         arrange(o);
     }

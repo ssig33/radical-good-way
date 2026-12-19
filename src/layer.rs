@@ -2,7 +2,7 @@
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_BACKGROUND, T_BOTTOM, T_OVERLAY, T_TOP, Tag, input, output, perf, srv, view};
+use crate::{T_BACKGROUND, T_BOTTOM, T_OVERLAY, T_TOP, Tag, input, menu, output, perf, srv, view};
 use std::ptr::null_mut;
 
 #[repr(C)]
@@ -28,6 +28,7 @@ fn tree_for(layer: u32) -> *mut wlr_scene_tree {
 /// Give keyboard focus to a layer surface (launchers, lock screens).
 pub fn focus(l: *mut LayerSurface) {
     let s = srv();
+    menu::close();
     s.focused_layer = l;
     unsafe { input::keyboard_enter((*(*l).wlr).surface) };
 }

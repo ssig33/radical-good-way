@@ -106,7 +106,7 @@ fn draw(sw: &Switcher) {
         let (x, y) = (a.x + (a.width - w) / 2, a.y + (a.height - h) / 2);
         wlr_scene_node_set_position(&mut (*sw.frame).node, x - deco::BORDER, y - deco::BORDER);
         wlr_scene_rect_set_size(sw.frame, w + 2 * deco::BORDER, h + 2 * deco::BORDER);
-        let buf = deco::render_list(&rows, w, sw.scale, &s.cfg.font, s.cfg.active_color);
+        let buf = deco::render_list(&rows, w, sw.scale, &s.cfg.font, s.cfg.active_color, true);
         wlr_scene_buffer_set_buffer(sw.list, buf);
         wlr_buffer_drop(buf);
         wlr_scene_buffer_set_dest_size(sw.list, w, h);

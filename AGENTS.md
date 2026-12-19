@@ -25,6 +25,7 @@ Every change has to fit these. When a change would break one of them, ask first.
 | `src/view.rs` | windows (xdg-shell and Xwayland), placement, focus, move/resize grabs, frame hit-testing |
 | `src/deco.rs` | title bar and window list rendering with cairo and Pango into a `wlr_buffer` |
 | `src/switcher.rs` | window list and outline shown during Alt+Tab |
+| `src/menu.rs` | window menu, opened from title bars and from a panel's taskbar |
 | `src/icon.rs` | application icons for the window list: lookup through desktop files and the hicolor theme, cache |
 | `src/workspace.rs` | workspaces: per-workspace scene trees, switching, ext-workspace-v1 |
 | `src/layer.rs` | layer-shell |

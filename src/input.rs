@@ -9,6 +9,7 @@
 //! Super+1..9, Super+0        show workspace 1..10
 //! Super+Shift+1..9, 0        send the focused window to workspace 1..10
 //! Super+left / right drag    move / resize
+//! Right click on a frame     window menu
 //! Ctrl+Alt+F1..F12           switch VT
 //! Super+Shift+e              quit
 //!
@@ -16,7 +17,7 @@
 
 use crate::ffi::*;
 use crate::listener::Listeners;
-use crate::{T_DRAG, Tag, config, deco, ime, layer, perf, spawn, srv, switcher, view, workspace};
+use crate::{T_DRAG, Tag, config, deco, ime, layer, menu, perf, spawn, srv, switcher, view, workspace};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -166,6 +167,15 @@ fn motion(time: u32) {
             view::grab_motion();
             return;
         }
+        if menu::motion(cx, cy) {
+            set_hovered(null_mut(), None);
+            set_cursor("default");
+            // A client that saw a button go down gets to see it go up.
+            if (*s.seat).pointer_state.button_count == 0 {
+                wlr_seat_pointer_clear_focus(s.seat);
+            }
+            return;
+        }
         match at(cx, cy) {
             Hit::Surface(surface, sx, sy, _) => {
                 set_hovered(null_mut(), None);
@@ -271,6 +281,15 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const DOUBLE_CLICK_MS: u32 = 400;
 
+/// How long after a right click on a panel an activation counts as caused by it.
+const PANEL_CLICK_MS: u32 = 500;
+
+/// Whether a panel was just right-clicked. True once per click.
+pub fn take_panel_right_click() -> bool {
+    let t = srv().panel_click.take();
+    t.is_some_and(|t| crate::now_msec().wrapping_sub(t) < PANEL_CLICK_MS)
+}
+
 /// Handle a pointer button ourselves. Returns true if clients must not see it.
 fn button(time: u32, btn: u32, state: u32) -> bool {
     let s = srv();
@@ -288,6 +307,10 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
             {
                 view::press_button(v, b);
             }
+            menu::release(cx, cy);
+            if btn == BTN_RIGHT && s.panel_click.is_some() {
+                s.panel_click = Some(crate::now_msec());
+            }
             if s.eaten_buttons > 0 {
                 s.eaten_buttons -= 1;
                 return true;
@@ -295,7 +318,12 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
             return false;
         }
 
+        s.panel_click = None;
         switcher::cancel();
+        if menu::press(cx, cy) {
+            s.eaten_buttons += 1;
+            return true;
+        }
         let hit = at(cx, cy);
         let kb = wlr_seat_get_keyboard(s.seat);
         let logo = !kb.is_null() && wlr_keyboard_get_modifiers(kb) & wlr_keyboard_modifier_WLR_MODIFIER_LOGO != 0;
@@ -325,6 +353,9 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
                 false
             }
             Hit::Surface(_, _, _, Owner::Layer(l)) => {
+                if btn == BTN_RIGHT {
+                    s.panel_click = Some(crate::now_msec());
+                }
                 if (*(*l).wlr).current.keyboard_interactive
                     == zwlr_layer_surface_v1_keyboard_interactivity_ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
                 {
@@ -350,6 +381,8 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
                         view::Region::Edge(e) => view::start_grab(v, e),
                         view::Region::None => {}
                     }
+                } else if btn == BTN_RIGHT {
+                    menu::open(v);
                 }
                 s.eaten_buttons += 1;
                 true
@@ -404,8 +437,17 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
                 let mods = wlr_keyboard_get_modifiers(kb);
                 let mut syms: *const xkb_keysym_t = std::ptr::null();
                 let n = xkb_state_key_get_syms((*kb).xkb_state, (*ev).keycode + 8, &mut syms);
-                for i in 0..n.max(0) as usize {
-                    handled |= binding(kb, *syms.add(i), mods);
+                let syms: Vec<u32> = (0..n.max(0) as usize).map(|i| *syms.add(i)).collect();
+                // Any key closes the window menu; Escape does nothing else.
+                if s.menu.is_some() {
+                    menu::close();
+                    refresh_pointer();
+                    handled = syms.contains(&XKB_KEY_Escape);
+                }
+                if !handled {
+                    for &sym in &syms {
+                        handled |= binding(kb, sym, mods);
+                    }
                 }
                 if !handled {
                     handled = workspace_key((*ev).keycode, mods);
