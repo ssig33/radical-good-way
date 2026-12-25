@@ -21,7 +21,7 @@ pub struct Menu {
     view: *mut view::View,
     actions: Vec<Action>,
     selected: Option<usize>,
-    /// A button went down inside the menu; releasing it on a row chooses that row.
+    /// The left button went down inside the menu; releasing it on a row chooses that row.
     armed: bool,
     /// The rows, without the border.
     area: wlr_box,
@@ -38,8 +38,8 @@ fn actions(workspaces: usize) -> Vec<Action> {
     a
 }
 
-fn label(v: *mut view::View, a: Action) -> String {
-    let mode = unsafe { (*v).mode };
+/// The text of `a` for a window in `mode`.
+fn label(a: Action, mode: view::Mode) -> String {
     match a {
         Action::Workspace(n) => return format!("Move to workspace {}", n + 1),
         Action::Minimize => "Minimize",
@@ -52,13 +52,19 @@ fn label(v: *mut view::View, a: Action) -> String {
     .into()
 }
 
-/// Whether choosing `a` would do something.
-fn enabled(v: *mut view::View, a: Action) -> bool {
+/// Whether choosing `a` would do something for a window on workspace `ws`.
+fn enabled(a: Action, ws: usize, minimized: bool) -> bool {
     match a {
-        Action::Workspace(n) => unsafe { (*v).ws != n },
-        Action::Minimize => !view::is_minimized(v),
+        Action::Workspace(n) => ws != n,
+        Action::Minimize => !minimized,
         _ => true,
     }
+}
+
+/// The row at a layout point, if it can be chosen.
+fn choice_at(m: &Menu, cx: f64, cy: f64) -> Option<usize> {
+    let (ws, minimized) = (unsafe { (*m.view).ws }, view::is_minimized(m.view));
+    row_at(m.area, cx, cy).filter(|&i| enabled(m.actions[i], ws, minimized))
 }
 
 /// Where a menu of `w` by `h` opened at (`x`, `y`) goes so that it and its border stay in `a`.
@@ -121,15 +127,17 @@ pub fn open(v: *mut view::View) {
 fn draw(m: &Menu) {
     let _t = perf::span("menu.draw");
     let s = srv();
+    let (mode, ws) = unsafe { ((*m.view).mode, (*m.view).ws) };
+    let minimized = view::is_minimized(m.view);
     let rows: Vec<deco::Row> = m
         .actions
         .iter()
         .enumerate()
         .map(|(i, &a)| deco::Row {
             icon: None,
-            text: label(m.view, a),
+            text: label(a, mode),
             selected: m.selected == Some(i),
-            dim: !enabled(m.view, a),
+            dim: !enabled(a, ws, minimized),
         })
         .collect();
     unsafe {
@@ -149,7 +157,7 @@ pub fn close() {
 /// The pointer is at a layout point. Returns false if there is no menu.
 pub fn motion(cx: f64, cy: f64) -> bool {
     let Some(m) = srv().menu.as_mut() else { return false };
-    let sel = row_at(m.area, cx, cy).filter(|&i| enabled(m.view, m.actions[i]));
+    let sel = choice_at(m, cx, cy);
     if m.selected != sel {
         m.selected = sel;
         draw(m);
@@ -158,11 +166,12 @@ pub fn motion(cx: f64, cy: f64) -> bool {
 }
 
 /// A button went down. Returns true if it was inside the menu; otherwise the
-/// menu closes and the click goes on to what is under it.
-pub fn press(cx: f64, cy: f64) -> bool {
+/// menu closes and the click goes on to what is under it. Only the left button
+/// chooses: the right click that opens the menu may be repeated over it.
+pub fn press(btn: u32, cx: f64, cy: f64) -> bool {
     let Some(m) = srv().menu.as_mut() else { return false };
     if row_at(m.area, cx, cy).is_some() {
-        m.armed = true;
+        m.armed |= btn == input::BTN_LEFT;
         return true;
     }
     close();
@@ -171,21 +180,28 @@ pub fn press(cx: f64, cy: f64) -> bool {
 }
 
 /// A button went up: carry out the row under the pointer if the press was inside too.
-pub fn release(cx: f64, cy: f64) {
+pub fn release(btn: u32, cx: f64, cy: f64) {
     let Some(m) = srv().menu.as_mut() else { return };
-    if !std::mem::take(&mut m.armed) {
+    if btn != input::BTN_LEFT || !std::mem::take(&mut m.armed) {
         return;
     }
     let v = m.view;
-    let Some(a) = row_at(m.area, cx, cy).map(|i| m.actions[i]).filter(|&a| enabled(v, a)) else {
+    let Some(a) = choice_at(m, cx, cy).map(|i| m.actions[i]) else {
         return;
     };
     close();
     match a {
         Action::Workspace(n) => view::send_to_workspace(v, n),
         Action::Minimize => view::minimize(v, true),
-        Action::Maximize => view::toggle_maximize(v),
-        Action::Fullscreen => view::toggle_fullscreen(v),
+        // The window may be minimized, behind others or on another workspace.
+        Action::Maximize => {
+            view::toggle_maximize(v);
+            view::focus(v);
+        }
+        Action::Fullscreen => {
+            view::toggle_fullscreen(v);
+            view::focus(v);
+        }
         Action::Close => view::close(v),
     }
     input::refresh_pointer();
@@ -214,6 +230,26 @@ mod tests {
         assert_eq!(actions(1).len(), 4);
         assert_eq!(actions(4).len(), 8);
         assert_eq!(actions(2)[1], Action::Workspace(1));
+    }
+
+    #[test]
+    fn maximize_and_fullscreen_rows_name_what_they_undo() {
+        use view::Mode;
+        let labels = |mode| [label(Action::Maximize, mode), label(Action::Fullscreen, mode)];
+        assert_eq!(labels(Mode::Normal), ["Maximize", "Fullscreen"]);
+        assert_eq!(labels(Mode::Left), ["Maximize", "Fullscreen"]);
+        assert_eq!(labels(Mode::Max), ["Restore", "Fullscreen"]);
+        assert_eq!(labels(Mode::Full), ["Maximize", "Leave fullscreen"]);
+    }
+
+    #[test]
+    fn rows_that_would_do_nothing_cannot_be_chosen() {
+        let disabled = |ws, minimized| -> Vec<Action> {
+            let all = actions(3).into_iter();
+            all.filter(|&a| !enabled(a, ws, minimized)).collect()
+        };
+        assert_eq!(disabled(1, false), [Action::Workspace(1)]);
+        assert_eq!(disabled(2, true), [Action::Workspace(2), Action::Minimize]);
     }
 
     #[test]

@@ -625,7 +625,8 @@ pub fn workspace_shown() {
     }
 }
 
-/// Move `v` to workspace `n`; it stays there and the focus stays here.
+/// Move `v` to workspace `n`, on top of the windows there. The workspace being
+/// shown stays; `v` gets the focus if that is where it went.
 pub fn send_to_workspace(v: *mut View, n: usize) {
     let s = srv();
     unsafe {
@@ -636,9 +637,16 @@ pub fn send_to_workspace(v: *mut View, n: usize) {
         switcher::remove(v);
         (*v).ws = n;
         place(v);
+        // `place` put it on top in the scene. A minimized window is raised when it comes back.
+        if !(*v).minimized {
+            s.views.retain(|&x| x != v);
+            s.views.insert(0, v);
+        }
         if s.focused == v {
             unfocus();
             focus_next();
+        } else if visible(v) && !(*v).minimized {
+            focus(v);
         }
     }
     input::refresh_pointer();
