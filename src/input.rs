@@ -277,7 +277,7 @@ fn workspace_key(keycode: u32, mods: u32) -> bool {
     true
 }
 
-const BTN_LEFT: u32 = 0x110;
+pub const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const DOUBLE_CLICK_MS: u32 = 400;
 
@@ -307,7 +307,7 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
             {
                 view::press_button(v, b);
             }
-            menu::release(cx, cy);
+            menu::release(btn, cx, cy);
             if btn == BTN_RIGHT && s.panel_click.is_some() {
                 s.panel_click = Some(crate::now_msec());
             }
@@ -320,7 +320,7 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
 
         s.panel_click = None;
         switcher::cancel();
-        if menu::press(cx, cy) {
+        if menu::press(btn, cx, cy) {
             s.eaten_buttons += 1;
             return true;
         }

@@ -18,7 +18,7 @@ Windows stack like on any ordinary desktop.
 - Drag the title bar to move a window, drag an edge or corner to resize it, double-click the title bar to maximize or restore it. Dragging a maximized window's title bar restores it.
 - Super+left-drag moves and Super+right-drag resizes any window from anywhere inside it.
 - Clicking a window brings it to the front.
-- Right-clicking a title bar or border opens the window menu: move to a workspace, minimize, maximize, fullscreen, close. Windows that draw their own title bar can open it too. A click outside the menu or any key closes it.
+- Right-clicking a title bar or border opens the window menu: move to a workspace, minimize, maximize, fullscreen, close. Maximize and fullscreen also bring the window to the front, and a window moved to the workspace being shown gets the focus. Windows that draw their own title bar can open it too. A click outside the menu or any key closes it.
 - New windows open at the size they ask for, centered on their parent window or on the output, and shrunk to fit if needed.
 - Windows that draw their own title bar (GTK header bars, or clients that ask for client-side decorations) get no frame from us.
 - Fullscreen covers the whole output, panels included.
