@@ -95,6 +95,7 @@ pub fn open(v: *mut view::View) {
     switcher::cancel();
     view::end_grab();
     let s = srv();
+    s.pressed = None;
     let actions = actions(s.workspaces.list.len());
     unsafe {
         let (x, y) = ((*s.cursor).x as i32, (*s.cursor).y as i32);

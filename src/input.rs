@@ -290,17 +290,25 @@ pub fn take_panel_right_click() -> bool {
     t.is_some_and(|t| crate::now_msec().wrapping_sub(t) < PANEL_CLICK_MS)
 }
 
+/// The button behind a client's request to move or resize its window: the first
+/// one held that clients know of.
+pub fn client_button() -> Option<u32> {
+    let p = unsafe { &(*srv().seat).pointer_state };
+    (p.button_count > 0).then(|| p.buttons[0].button)
+}
+
 /// Handle a pointer button ourselves. Returns true if clients must not see it.
 fn button(time: u32, btn: u32, state: u32) -> bool {
     let s = srv();
     unsafe {
         let (cx, cy) = ((*s.cursor).x, (*s.cursor).y);
         if state != wl_pointer_button_state_WL_POINTER_BUTTON_STATE_PRESSED {
-            if s.grab.is_some() {
+            if view::grab_ends_with(btn) {
                 view::end_grab();
                 refresh_pointer();
             }
-            if let Some((v, b)) = s.pressed.take()
+            if btn == BTN_LEFT
+                && let Some((v, b)) = s.pressed.take()
                 && let Hit::Frame(hv, view::Region::Button(hb)) = at(cx, cy)
                 && hv == v
                 && hb == b
@@ -311,17 +319,18 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
             if btn == BTN_RIGHT && s.panel_click.is_some() {
                 s.panel_click = Some(crate::now_msec());
             }
-            if s.eaten_buttons > 0 {
-                s.eaten_buttons -= 1;
-                return true;
+            // A release reaches clients only if its press did.
+            let eaten = s.eaten_buttons.iter().position(|&b| b == btn);
+            if let Some(i) = eaten {
+                s.eaten_buttons.swap_remove(i);
             }
-            return false;
+            return eaten.is_some();
         }
 
         s.panel_click = None;
         switcher::cancel();
         if menu::press(btn, cx, cy) {
-            s.eaten_buttons += 1;
+            s.eaten_buttons.push(btn);
             return true;
         }
         let hit = at(cx, cy);
@@ -340,8 +349,8 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
             } else {
                 view::nearest_edges(target, cx, cy)
             };
-            view::start_grab(target, edges);
-            s.eaten_buttons += 1;
+            view::start_grab(target, edges, Some(btn));
+            s.eaten_buttons.push(btn);
             return true;
         }
 
@@ -374,17 +383,17 @@ fn button(time: u32, btn: u32, state: u32) -> bool {
                                 view::toggle_maximize(v);
                             } else {
                                 s.last_title_click = (time, v);
-                                view::start_grab(v, 0);
+                                view::start_grab(v, 0, Some(btn));
                             }
                         }
                         view::Region::Button(b) => s.pressed = Some((v, b)),
-                        view::Region::Edge(e) => view::start_grab(v, e),
+                        view::Region::Edge(e) => view::start_grab(v, e, Some(btn)),
                         view::Region::None => {}
                     }
                 } else if btn == BTN_RIGHT {
                     menu::open(v);
                 }
-                s.eaten_buttons += 1;
+                s.eaten_buttons.push(btn);
                 true
             }
             _ => false,
