@@ -372,6 +372,9 @@ pub fn place(v: *mut View) {
                 if (*v).mode != Mode::Normal || (*x).x as i32 != c.x || (*x).y as i32 != c.y {
                     wlr_xwayland_surface_configure(x, c.x as i16, c.y as i16, w as u16, h as u16);
                 }
+                // Stays set in fullscreen: if it changed while wlroots handles a client's
+                // fullscreen request, wlroots would report a maximize request as well.
+                let max = max || ((*v).mode == Mode::Full && (*v).restore == Mode::Max);
                 wlr_xwayland_surface_set_maximized(x, max, max);
                 wlr_xwayland_surface_set_fullscreen(x, (*v).mode == Mode::Full);
             }
