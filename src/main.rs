@@ -78,10 +78,10 @@ pub struct Server {
     pub grab: Option<view::Grab>,
     /// Window whose title bar button is under the pointer.
     pub hovered: *mut view::View,
-    /// Title bar button pressed and not yet released.
+    /// Title bar button the left button went down on and has not been released from.
     pub pressed: Option<(*mut view::View, deco::Button)>,
-    /// Pointer buttons whose press we kept from clients.
-    pub eaten_buttons: u32,
+    /// Held pointer buttons whose press we kept from clients.
+    pub eaten_buttons: Vec<u32>,
     /// Last click on a title bar, for double clicks.
     pub last_title_click: (u32, *mut view::View),
     /// When the right button last went down or up in a click on a layer surface.
@@ -314,7 +314,7 @@ unsafe fn run(cfg: Config) {
             grab: None,
             hovered: null_mut(),
             pressed: None,
-            eaten_buttons: 0,
+            eaten_buttons: Vec::new(),
             last_title_click: (0, null_mut()),
             panel_click: None,
             seat,

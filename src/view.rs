@@ -325,6 +325,11 @@ pub fn place(v: *mut View) {
         };
         if (*(*v).tree).node.parent != parent {
             wlr_scene_node_reparent(&mut (*(*v).tree).node, parent);
+            // That put it on top. Clicks go by the order of `s.views`, so stack it by that.
+            let above = s.views.iter().take_while(|&&x| x != v);
+            if let Some(&a) = above.filter(|&&x| (*(*x).tree).node.parent == parent).last() {
+                wlr_scene_node_place_below(&mut (*(*v).tree).node, &mut (*(*a).tree).node);
+            }
         }
         wlr_scene_node_set_position(&mut (*(*v).tree).node, c.x, c.y);
         (*v).shown = c;
@@ -367,6 +372,9 @@ pub fn place(v: *mut View) {
                 if (*v).mode != Mode::Normal || (*x).x as i32 != c.x || (*x).y as i32 != c.y {
                     wlr_xwayland_surface_configure(x, c.x as i16, c.y as i16, w as u16, h as u16);
                 }
+                // Stays set in fullscreen: if it changed while wlroots handles a client's
+                // fullscreen request, wlroots would report a maximize request as well.
+                let max = max || ((*v).mode == Mode::Full && (*v).restore == Mode::Max);
                 wlr_xwayland_surface_set_maximized(x, max, max);
                 wlr_xwayland_surface_set_fullscreen(x, (*v).mode == Mode::Full);
             }
@@ -440,6 +448,27 @@ pub fn toggle_maximize(v: *mut View) {
         }
     };
     set_mode(v, m);
+}
+
+/// The mode after a request to maximize or unmaximize a window in `mode`.
+fn maximized(mode: Mode, on: bool) -> Mode {
+    match mode {
+        _ if on => Mode::Max,
+        Mode::Max => Mode::Normal,
+        m => m,
+    }
+}
+
+/// A client or a panel asks to maximize or unmaximize `v`. While it is
+/// fullscreen, that only changes the mode it returns to.
+fn request_maximize(v: *mut View, on: bool) {
+    unsafe {
+        if (*v).mode == Mode::Full {
+            (*v).restore = maximized((*v).restore, on);
+        } else {
+            set_mode(v, maximized((*v).mode, on));
+        }
+    }
 }
 
 /// Super+Down: restore a maximized or snapped window, minimize a normal one.
@@ -634,12 +663,12 @@ pub fn send_to_workspace(v: *mut View, n: usize) {
         end_grab_of(v);
         switcher::remove(v);
         (*v).ws = n;
-        place(v);
-        // `place` put it on top in the scene. A minimized window is raised when it comes back.
+        // A minimized window is raised when it comes back.
         if !(*v).minimized {
             s.views.retain(|&x| x != v);
             s.views.insert(0, v);
         }
+        place(v);
         if s.focused == v {
             unfocus();
             focus_next();
@@ -799,9 +828,11 @@ pub struct Grab {
     start: wlr_box,
     /// A move of a maximized window starts only once the pointer really moves.
     armed: bool,
+    /// The button whose release ends the grab; without one, any does.
+    button: Option<u32>,
 }
 
-pub fn start_grab(v: *mut View, edges: u32) {
+pub fn start_grab(v: *mut View, edges: u32, button: Option<u32>) {
     let s = srv();
     unsafe {
         if (*v).mode == Mode::Full || (edges != 0 && (*v).mode != Mode::Normal) {
@@ -822,6 +853,7 @@ pub fn start_grab(v: *mut View, edges: u32) {
             cy: (*s.cursor).y,
             start: (*v).geom,
             armed: (*v).mode != Mode::Normal,
+            button,
         });
     }
 }
@@ -876,6 +908,12 @@ pub fn grab_motion() {
         request_size(v, b.width, b.height);
         place(v);
     }
+}
+
+/// Whether there is a grab that the release of `btn` ends.
+pub fn grab_ends_with(btn: u32) -> bool {
+    let grab = srv().grab.as_ref();
+    grab.is_some_and(|g| g.button.is_none_or(|b| b == btn))
 }
 
 pub fn end_grab() {
@@ -990,7 +1028,7 @@ fn map(v: *mut View, parent: *mut View) {
         });
         (*v).foreign_ls.add(&mut (*f).events.request_maximize, move |data| {
             let ev = data as *mut wlr_foreign_toplevel_handle_v1_maximized_event;
-            set_mode(v, if (*ev).maximized { Mode::Max } else { Mode::Normal });
+            request_maximize(v, (*ev).maximized);
         });
         (*v).foreign_ls.add(&mut (*f).events.request_fullscreen, move |data| {
             let ev = data as *mut wlr_foreign_toplevel_handle_v1_fullscreen_event;
@@ -1162,16 +1200,9 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
         });
         (*v).ls.add(&mut (*t).events.request_maximize, move |_| {
             if (*v).mapped {
-                let want = if (*t).requested.maximized {
-                    Mode::Max
-                } else {
-                    Mode::Normal
-                };
-                if want != (*v).mode {
-                    set_mode(v, want);
-                    return;
-                }
+                request_maximize(v, (*t).requested.maximized);
             }
+            // The client gets a configure even if nothing changed.
             if (*base).initialized {
                 wlr_xdg_surface_schedule_configure(base);
             }
@@ -1180,13 +1211,13 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
             .add(&mut (*t).events.request_minimize, move |_| minimize(v, true));
         (*v).ls.add(&mut (*t).events.request_move, move |_| {
             if (*v).mapped && (*srv().seat).pointer_state.button_count > 0 {
-                start_grab(v, 0);
+                start_grab(v, 0, input::client_button());
             }
         });
         (*v).ls.add(&mut (*t).events.request_resize, move |data| {
             let ev = data as *mut wlr_xdg_toplevel_resize_event;
             if (*v).mapped && (*srv().seat).pointer_state.button_count > 0 {
-                start_grab(v, (*ev).edges);
+                start_grab(v, (*ev).edges, input::client_button());
             }
         });
         (*v).ls.add(&mut (*t).events.request_show_window_menu, move |_| {
@@ -1324,8 +1355,7 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
         });
         (*v).ls.add(&mut (*x).events.request_maximize, move |_| {
             if (*v).mapped && !(*v).unmanaged {
-                let want = (*x).maximized_horz && (*x).maximized_vert;
-                set_mode(v, if want { Mode::Max } else { Mode::Normal });
+                request_maximize(v, (*x).maximized_horz && (*x).maximized_vert);
             }
         });
         (*v).ls.add(&mut (*x).events.request_minimize, move |data| {
@@ -1336,13 +1366,13 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
         });
         (*v).ls.add(&mut (*x).events.request_move, move |_| {
             if (*v).mapped && !(*v).unmanaged {
-                start_grab(v, 0);
+                start_grab(v, 0, input::client_button());
             }
         });
         (*v).ls.add(&mut (*x).events.request_resize, move |data| {
             let ev = data as *mut wlr_xwayland_resize_event;
             if (*v).mapped && !(*v).unmanaged {
-                start_grab(v, (*ev).edges);
+                start_grab(v, (*ev).edges, input::client_button());
             }
         });
         (*v).ls.add(&mut (*x).events.set_title, move |_| update_title(v));
@@ -1451,5 +1481,18 @@ pub fn init() {
                 focus(v);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmaximizing_keeps_a_window_that_is_not_maximized() {
+        assert!(maximized(Mode::Max, false) == Mode::Normal);
+        assert!(maximized(Mode::Left, false) == Mode::Left);
+        assert!(maximized(Mode::Right, false) == Mode::Right);
+        assert!(maximized(Mode::Left, true) == Mode::Max);
     }
 }
