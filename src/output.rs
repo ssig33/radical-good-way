@@ -3,7 +3,7 @@
 
 use crate::ffi::*;
 use crate::listener::{Listeners, list_iter};
-use crate::{T_BACKDROP, layer, menu, perf, srv, view, workspace};
+use crate::{T_BACKDROP, capture, layer, menu, perf, srv, view, workspace};
 use std::mem::offset_of;
 use std::ptr::null_mut;
 
@@ -16,7 +16,80 @@ pub struct Output {
     pub usable: wlr_box,
     pub layers: Vec<*mut layer::LayerSurface>,
     backdrop: *mut wlr_scene_rect,
+    pace: Pace,
+    /// Goes off when it is time to composite.
+    timer: *mut wl_event_source,
+    waiting: bool,
     ls: Listeners,
+}
+
+/// When to composite. A frame put together right after a vblank shows only what
+/// clients drew before it, a whole refresh later. One put together shortly
+/// before the next vblank also shows what they drew in response to the last.
+/// All times are in nanoseconds.
+struct Pace {
+    /// When the last frame appeared, and the time between frames (0 if not known).
+    vblank: u64,
+    refresh: u64,
+    /// The vblank the last frame was meant for, or 0 if it did not wait.
+    aim: u64,
+    /// How often the time left for compositing is doubled, because frames came too late.
+    step: u32,
+    /// How many frames to stay there, and how many are left.
+    hold: u32,
+    left: u32,
+}
+
+/// Time left for compositing.
+const LEAD: u64 = 5_000_000;
+const HOLD_MIN: u32 = 64;
+const HOLD_MAX: u32 = 4096;
+
+impl Pace {
+    const fn new() -> Pace {
+        Pace {
+            vblank: 0,
+            refresh: 0,
+            aim: 0,
+            step: 0,
+            hold: HOLD_MIN,
+            left: HOLD_MIN,
+        }
+    }
+
+    /// How many milliseconds to wait at `now`, if at all.
+    fn wait(&self, now: u64) -> Option<i32> {
+        let due = (self.vblank + self.refresh).checked_sub(LEAD << self.step)?;
+        let ms = due.saturating_sub(now) / 1_000_000;
+        (self.refresh > 0 && ms > 0).then_some(ms as i32)
+    }
+
+    /// A frame appeared at `vblank`.
+    fn shown(&mut self, vblank: u64, refresh: u64) {
+        let late = self.aim > 0 && vblank > self.aim + refresh / 2;
+        (self.vblank, self.refresh, self.aim) = (vblank, refresh, 0);
+        if late {
+            if LEAD << self.step < refresh {
+                self.step += 1;
+            }
+            self.hold = (self.hold * 2).min(HOLD_MAX);
+            self.left = self.hold;
+            return;
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            if self.step > 0 {
+                self.step -= 1;
+            } else {
+                self.hold = (self.hold / 2).max(HOLD_MIN);
+            }
+            self.left = self.hold;
+        }
+    }
+}
+
+fn nsec(t: &timespec) -> u64 {
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
 /// Scale from the panel's pixel density: 110 DPI per 1.0, in quarter steps.
@@ -178,6 +251,24 @@ unsafe fn apply_config(config: *mut wlr_output_configuration_v1, test_only: bool
     }
 }
 
+unsafe fn composite(o: *mut Output) {
+    let _t = perf::span("scene.commit");
+    unsafe { wlr_scene_output_commit((*o).scene_output, std::ptr::null()) };
+}
+
+/// The next vblank is near.
+unsafe extern "C" fn due(o: *mut libc::c_void) -> i32 {
+    unsafe {
+        let o = o as *mut Output;
+        (*o).waiting = false;
+        if (*(*o).wlr).enabled && wlr_scene_output_needs_frame((*o).scene_output) {
+            (*o).pace.aim = (*o).pace.vblank + (*o).pace.refresh;
+            composite(o);
+        }
+    }
+    0
+}
+
 fn new_output(wlr: *mut wlr_output) {
     let s = srv();
     unsafe {
@@ -204,19 +295,40 @@ fn new_output(wlr: *mut wlr_output) {
             usable: wlr_box::default(),
             layers: Vec::new(),
             backdrop,
+            pace: Pace::new(),
+            timer: null_mut(),
+            waiting: false,
             ls: Listeners::default(),
         }));
         s.outputs.push(o);
 
-        (*o).ls.add(&mut (*wlr).events.frame, move |_| {
-            let _t = perf::span("output.frame");
-            {
-                let _t = perf::span("scene.commit");
-                wlr_scene_output_commit((*o).scene_output, std::ptr::null());
+        (*o).timer = wl_event_loop_add_timer(s.event_loop, Some(due), o as *mut _);
+        (*o).ls.add(&mut (*wlr).events.present, move |data| {
+            let ev = &*(data as *mut wlr_output_event_present);
+            if ev.presented {
+                // Without a vblank to aim for, there is no point in waiting.
+                let vsync = ev.flags & wlr_output_present_flag_WLR_OUTPUT_PRESENT_VSYNC != 0;
+                let refresh = if vsync { ev.refresh as u64 } else { 0 };
+                (*o).pace.shown(nsec(&ev.when), refresh);
             }
+        });
+        (*o).ls.add(&mut (*wlr).events.frame, move |_| {
+            if (*o).waiting {
+                return;
+            }
+            let _t = perf::span("output.frame");
             let mut now = crate::now();
+            if let Some(ms) = (*o).pace.wait(nsec(&now)) {
+                (*o).waiting = true;
+                wl_event_source_timer_update((*o).timer, ms);
+            } else {
+                composite(o);
+                now = crate::now();
+            }
             wlr_scene_output_send_frame_done((*o).scene_output, &mut now);
         });
+        (*o).ls
+            .add(&mut (*wlr).events.commit, |data| capture::committed(data as _));
         (*o).ls.add(&mut (*wlr).events.request_state, move |data| {
             let ev = data as *mut wlr_output_event_request_state;
             wlr_output_commit_state((*o).wlr, (*ev).state);
@@ -238,6 +350,7 @@ fn destroy(o: *mut Output) {
     let s = srv();
     unsafe {
         (*o).ls.unlink_all();
+        wl_event_source_remove((*o).timer);
         for l in (*o).layers.clone() {
             wlr_layer_surface_v1_destroy((*l).wlr);
         }
@@ -252,7 +365,10 @@ fn destroy(o: *mut Output) {
 
 /// Stop listening to `o` (at exit, before the backend is destroyed).
 pub fn forget(o: *mut Output) {
-    unsafe { (*o).ls.unlink_all() };
+    unsafe {
+        (*o).ls.unlink_all();
+        wl_event_source_remove((*o).timer);
+    }
 }
 
 pub fn init() {
@@ -277,5 +393,84 @@ pub fn init() {
             wlr_output_commit_state((*ev).output, &st);
             wlr_output_state_finish(&mut st);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+
+    const HZ60: u64 = 16_666_667;
+    const HZ360: u64 = 2_777_778;
+
+    /// Show a frame that was composited in time, or a refresh too late.
+    fn frame(p: &mut Pace, late: bool) {
+        let next = p.vblank + p.refresh;
+        if p.wait(p.vblank).is_some() {
+            p.aim = next;
+        }
+        p.shown(if late { next + p.refresh } else { next }, p.refresh);
+    }
+
+    fn paced(refresh: u64) -> Pace {
+        let mut p = Pace::new();
+        p.shown(1_000 * refresh, refresh);
+        p
+    }
+
+    #[test]
+    fn waits_for_part_of_a_refresh() {
+        let p = paced(HZ60);
+        let ms = p.wait(p.vblank).unwrap() as u64;
+        assert!(ms > 0 && ms * 1_000_000 < HZ60);
+        // Less if some of it has passed, and not at all close to the vblank or after it.
+        assert!((p.wait(p.vblank + 3_000_000).unwrap() as u64) < ms);
+        assert_eq!(p.wait(p.vblank + HZ60 - 1), None);
+        assert_eq!(p.wait(p.vblank + 100 * HZ60), None);
+    }
+
+    #[test]
+    fn does_not_wait_without_time_or_a_vblank() {
+        assert_eq!(Pace::new().wait(5), None);
+        assert_eq!(paced(0).wait(5), None);
+        let p = paced(HZ360);
+        assert_eq!(p.wait(p.vblank), None);
+    }
+
+    #[test]
+    fn late_frames_leave_more_time_until_there_is_no_wait() {
+        let mut p = paced(HZ60);
+        let mut last = p.wait(p.vblank);
+        while let Some(ms) = last {
+            frame(&mut p, true);
+            last = p.wait(p.vblank);
+            assert!(last.is_none_or(|l| l < ms));
+        }
+        // Frames that did not wait cannot be too late.
+        let step = p.step;
+        frame(&mut p, true);
+        assert_eq!(p.step, step);
+    }
+
+    #[test]
+    fn waits_again_later_but_ever_more_rarely_if_that_fails() {
+        let frames_until_wait = |p: &mut Pace| {
+            let mut n = 0;
+            while p.wait(p.vblank).is_none() {
+                frame(p, false);
+                n += 1;
+            }
+            n
+        };
+        let mut p = paced(HZ60);
+        let mut last = 0;
+        for _ in 0..3 {
+            while p.wait(p.vblank).is_some() {
+                frame(&mut p, true);
+            }
+            let n = frames_until_wait(&mut p);
+            assert!(n > last);
+            last = n;
+        }
     }
 }

@@ -12,6 +12,7 @@
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+mod capture;
 mod config;
 mod cursor;
 mod deco;
@@ -32,9 +33,8 @@ use config::Config;
 use ffi::*;
 use listener::Listeners;
 use std::any::Any;
-use std::ffi::{CStr, c_void};
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::ptr::null_mut;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::ptr::{null, null_mut};
 
 /// Stacking order of the scene, bottom to top.
 pub const T_BACKDROP: usize = 0;
@@ -103,6 +103,7 @@ pub struct Server {
     pub menu: Option<menu::Menu>,
     /// Application icons for the Alt+Tab list.
     pub icons: icon::Cache,
+    pub capture: capture::Capture,
     pub drag_icon: *mut wlr_scene_tree,
     pub keyboards: usize,
     /// Keymap of the physical keyboards, compiled when the first one appears.
@@ -141,48 +142,66 @@ pub fn defer_drop(b: Box<dyn Any>) {
 
 /// Run a shell command, detached from the compositor.
 pub fn spawn(cmd: &str) {
-    use std::os::unix::process::CommandExt;
-    let mut c = std::process::Command::new("/bin/sh");
-    c.arg("-c").arg(cmd).process_group(0);
-    unsafe {
-        c.pre_exec(|| {
-            // wl_event_loop_add_signal blocks signals; children must not inherit that.
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigprocmask(libc::SIG_SETMASK, &set, null_mut());
-            Ok(())
-        });
+    unsafe extern "C" {
+        static environ: *const *mut c_char;
     }
-    match c.spawn() {
-        Ok(child) => reap(child),
-        Err(e) => eprintln!("radical-good-way: cannot run {cmd}: {e}"),
+    let Ok(line) = CString::new(cmd) else { return };
+    let args = [c"sh".as_ptr(), c"-c".as_ptr(), line.as_ptr(), null()];
+    // Not `Command`: it would have to fork to change the signal mask, and forking
+    // takes longer the more memory is mapped, which is a lot with a GPU.
+    unsafe {
+        let mut attr = std::mem::zeroed();
+        libc::posix_spawnattr_init(&mut attr);
+        let flags = libc::POSIX_SPAWN_SETPGROUP | libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
+        libc::posix_spawnattr_setflags(&mut attr, flags as _);
+        // wl_event_loop_add_signal blocks signals and Rust ignores SIGPIPE; children must not inherit that.
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::posix_spawnattr_setsigmask(&mut attr, &set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        libc::posix_spawnattr_setsigdefault(&mut attr, &set);
+        let mut pid = 0;
+        let r = libc::posix_spawn(
+            &mut pid,
+            c"/bin/sh".as_ptr(),
+            null(),
+            &attr,
+            args.as_ptr() as *const *mut c_char,
+            environ,
+        );
+        libc::posix_spawnattr_destroy(&mut attr);
+        if r == 0 {
+            reap(pid);
+        } else {
+            let e = std::io::Error::from_raw_os_error(r);
+            eprintln!("radical-good-way: cannot run {cmd}: {e}");
+        }
     }
 }
 
-/// Collect `child` when it exits, without keeping a thread waiting for it.
-fn reap(child: std::process::Child) {
+/// Collect the child `pid` when it exits, without keeping a thread waiting for it.
+unsafe fn reap(pid: i32) {
     struct Running {
-        child: std::process::Child,
+        pid: i32,
         source: *mut wl_event_source,
-        _pidfd: OwnedFd,
     }
-    unsafe extern "C" fn exited(_: i32, _: u32, data: *mut c_void) -> i32 {
+    unsafe extern "C" fn exited(pidfd: i32, _: u32, data: *mut c_void) -> i32 {
         unsafe {
-            let mut r = Box::from_raw(data as *mut Running);
+            let r = Box::from_raw(data as *mut Running);
             wl_event_source_remove(r.source);
-            let _ = r.child.wait();
+            libc::close(pidfd);
+            libc::waitpid(r.pid, null_mut(), 0);
         }
         0
     }
     unsafe {
-        let fd = libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32;
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
         if fd < 0 {
             return;
         }
         let r = Box::into_raw(Box::new(Running {
-            child,
+            pid,
             source: null_mut(),
-            _pidfd: OwnedFd::from_raw_fd(fd),
         }));
         (*r).source = wl_event_loop_add_fd(srv().event_loop, fd, WL_EVENT_READABLE, Some(exited), r as *mut c_void);
     }
@@ -311,6 +330,7 @@ unsafe fn run(cfg: Config) {
             switcher: None,
             menu: None,
             icons: icon::Cache::new(),
+            capture: capture::Capture::new(display, renderer),
             drag_icon: null_mut(),
             keyboards: 0,
             keymap: null_mut(),
@@ -332,12 +352,10 @@ unsafe fn run(cfg: Config) {
         wlr_primary_selection_v1_device_manager_create(display);
         wlr_data_control_manager_v1_create(display);
         wlr_ext_data_control_manager_v1_create(display, 1);
-        wlr_screencopy_manager_v1_create(display);
         wlr_export_dmabuf_manager_v1_create(display);
-        wlr_ext_image_copy_capture_manager_v1_create(display, 1);
-        wlr_ext_output_image_capture_source_manager_v1_create(display, 1);
         wlr_xdg_output_manager_v1_create(display, output_layout);
 
+        capture::init();
         workspace::init();
         output::init();
         view::init();

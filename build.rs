@@ -44,7 +44,7 @@ fn main() {
     let mut builder = bindgen::Builder::default()
         .header("wrapper.h")
         .clang_arg(format!("-I{}", out.display()))
-        .allowlist_function("wlr_.*|wl_.*|xkb_.*|libinput_device_config_tap_set_enabled")
+        .allowlist_function("wlr_.*|wl_.*|xkb_.*|pixman_region32_.*|libinput_device_config_tap_set_enabled")
         .allowlist_type("wlr_.*|wl_.*|xkb_.*|ext_workspace_.*")
         .allowlist_var("WLR_.*|WL_.*|XKB_.*")
         .derive_default(true)

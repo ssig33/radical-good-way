@@ -21,7 +21,8 @@ Every change has to fit these. When a change would break one of them, ask first.
 | `build.rs`, `wrapper.h` | bindgen over the wlroots headers; generates the protocol headers wlroots needs |
 | `src/main.rs` | `Server`, startup, protocol globals, child processes, scene tree order (`T_*`) |
 | `src/listener.rs` | `wl_signal` to Rust closure glue (`Listeners`), `wl_list` iteration |
-| `src/output.rs` | outputs, scale, output management (wlr-randr), output power (wlopm) |
+| `src/output.rs` | outputs, scale, when to composite, output management (wlr-randr), output power (wlopm) |
+| `src/capture.rs` | screen captures into shared memory, without making the main thread wait |
 | `src/view.rs` | windows (xdg-shell and Xwayland), placement, focus, move/resize grabs, frame hit-testing |
 | `src/deco.rs` | title bar and window list rendering with cairo and Pango into a `wlr_buffer` |
 | `src/switcher.rs` | window list and outline shown during Alt+Tab |
@@ -39,7 +40,7 @@ Every change has to fit these. When a change would break one of them, ask first.
 ## Code conventions
 
 - wlroots is used directly through the bindgen bindings in `crate::ffi`. There is no safe wrapper; keep `unsafe` blocks around the FFI calls and keep the Rust side simple.
-- The compositor is single-threaded. Global state is reached with `srv()`.
+- The compositor is single-threaded, except that a thread in `src/capture.rs` writes captured pixels to clients. Global state is reached with `srv()`.
 - Objects that wlroots owns (windows, layer surfaces, popups, ...) are `Box::into_raw`'d Rust structs whose listeners capture the raw pointer. On destroy, unlink every listener (`Listeners::unlink_all`) and free the box with `defer_drop`, never directly: the closure that is running may belong to it.
 - wlroots asserts that nothing listens to an object when it is destroyed. Unlink listeners before the object goes away, including at exit (see the end of `run` in `src/main.rs`).
 - Scene nodes whose `data` is non-null point to a struct that starts with `Tag` (`View` or `LayerSurface`). Hit-testing climbs the scene tree to find them.
