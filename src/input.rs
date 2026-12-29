@@ -18,7 +18,7 @@
 use crate::ffi::*;
 use crate::listener::Listeners;
 use crate::{T_DRAG, Tag, config, deco, ime, layer, menu, perf, spawn, srv, switcher, view, workspace};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::ptr::null_mut;
 
 /// What is under a layout point.
@@ -122,7 +122,7 @@ fn set_cursor(name: &'static str) {
     let s = srv();
     if s.cursor_name != name {
         let c = std::ffi::CString::new(name).unwrap();
-        unsafe { wlr_cursor_set_xcursor(s.cursor, s.xcursor, c.as_ptr()) };
+        s.cursor_theme.show(s.cursor, &c);
         s.cursor_name = name;
     }
 }
@@ -398,16 +398,17 @@ fn new_keyboard(dev: *mut wlr_input_device, physical: bool) {
     unsafe {
         let kb = wlr_keyboard_from_input_device(dev);
         if physical {
-            // Layout and options come from XKB_DEFAULT_* in the environment.
-            let ctx = xkb_context_new(xkb_context_flags_XKB_CONTEXT_NO_FLAGS);
-            let keymap = xkb_keymap_new_from_names(
-                ctx,
-                std::ptr::null(),
-                xkb_keymap_compile_flags_XKB_KEYMAP_COMPILE_NO_FLAGS,
-            );
-            wlr_keyboard_set_keymap(kb, keymap);
-            xkb_keymap_unref(keymap);
-            xkb_context_unref(ctx);
+            if s.keymap.is_null() {
+                // Layout and options come from XKB_DEFAULT_* in the environment.
+                let ctx = xkb_context_new(xkb_context_flags_XKB_CONTEXT_NO_FLAGS);
+                s.keymap = xkb_keymap_new_from_names(
+                    ctx,
+                    std::ptr::null(),
+                    xkb_keymap_compile_flags_XKB_KEYMAP_COMPILE_NO_FLAGS,
+                );
+                xkb_context_unref(ctx);
+            }
+            wlr_keyboard_set_keymap(kb, s.keymap);
             wlr_keyboard_set_repeat_info(kb, 25, 600);
         }
 
@@ -597,7 +598,8 @@ pub fn init() {
             let s = srv();
             let ev = data as *mut wlr_cursor_shape_manager_v1_request_set_shape_event;
             if (*ev).seat_client == (*s.seat).pointer_state.focused_client {
-                wlr_cursor_set_xcursor(s.cursor, s.xcursor, wlr_cursor_shape_v1_name((*ev).shape));
+                let name = CStr::from_ptr(wlr_cursor_shape_v1_name((*ev).shape));
+                s.cursor_theme.show(s.cursor, name);
                 s.cursor_name = "";
             }
         });

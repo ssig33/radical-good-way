@@ -129,6 +129,14 @@ unsafe fn apply_config(config: *mut wlr_output_configuration_v1, test_only: bool
     unsafe {
         let mut len = 0usize;
         let states = wlr_output_configuration_v1_build_state(config, &mut len);
+        if !states.is_null() && !test_only {
+            for i in 0..len {
+                let st = &(*states.add(i)).base;
+                if st.committed & wlr_output_state_field_WLR_OUTPUT_STATE_SCALE != 0 {
+                    s.cursor_theme.add_scale(st.scale);
+                }
+            }
+        }
         let ok = !states.is_null()
             && if test_only {
                 wlr_backend_test(s.backend, states, len)
@@ -216,6 +224,7 @@ fn new_output(wlr: *mut wlr_output) {
         });
         (*o).ls.add(&mut (*wlr).events.destroy, move |_| destroy(o));
 
+        s.cursor_theme.add_scale((*wlr).scale);
         let lo = wlr_output_layout_add_auto(s.output_layout, wlr);
         wlr_scene_output_layout_add_output(s.scene_layout, lo, (*o).scene_output);
         workspace::output_added(wlr);

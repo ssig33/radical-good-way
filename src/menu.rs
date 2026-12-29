@@ -151,6 +151,7 @@ fn draw(m: &Menu) {
 pub fn close() {
     if let Some(m) = srv().menu.take() {
         unsafe { wlr_scene_node_destroy(&mut (*m.tree).node) };
+        deco::list_closed();
     }
 }
 

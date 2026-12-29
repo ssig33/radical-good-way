@@ -4,7 +4,7 @@
 //! the front. Windows that draw their own decorations get none from us.
 //! Nothing animates.
 
-use crate::deco::{self, BORDER, Button, TITLE_H, TitleState};
+use crate::deco::{self, BORDER, Button, TITLE_H, TitleBar, TitleState};
 use crate::ffi::*;
 use crate::listener::Listeners;
 use crate::{T_UNMANAGED, Tag, cstr, input, layer, menu, output, perf, srv, switcher, workspace};
@@ -50,8 +50,7 @@ pub struct View {
     /// Container, positioned at the top-left corner of the window content.
     tree: *mut wlr_scene_tree,
     border: [*mut wlr_scene_rect; 4],
-    title: *mut wlr_scene_buffer,
-    title_state: Option<TitleState>,
+    title: Option<TitleBar>,
     pub mode: Mode,
     /// Mode to return to when leaving fullscreen.
     restore: Mode,
@@ -88,8 +87,7 @@ impl View {
             shell,
             tree: null_mut(),
             border: [null_mut(); 4],
-            title: null_mut(),
-            title_state: None,
+            title: None,
             mode: Mode::Normal,
             restore: Mode::Normal,
             geom: wlr_box::default(),
@@ -126,11 +124,20 @@ pub fn surface(v: *mut View) -> *mut wlr_surface {
     }
 }
 
-fn title(v: *mut View) -> (String, String) {
+fn title(v: *mut View) -> String {
     unsafe {
         match (*v).shell {
-            Shell::Xdg(t) => (cstr((*t).title), cstr((*t).app_id)),
-            Shell::X11(x) => (cstr((*x).title), cstr((*x).class)),
+            Shell::Xdg(t) => cstr((*t).title),
+            Shell::X11(x) => cstr((*x).title),
+        }
+    }
+}
+
+fn app_id(v: *mut View) -> String {
+    unsafe {
+        match (*v).shell {
+            Shell::Xdg(t) => cstr((*t).app_id),
+            Shell::X11(x) => cstr((*x).class),
         }
     }
 }
@@ -219,10 +226,9 @@ fn create_tree(v: *mut View, content: impl FnOnce(*mut wlr_scene_tree)) {
             for b in (*v).border.iter_mut() {
                 *b = wlr_scene_rect_create(tree, 0, 0, deco::INACTIVE_BORDER.as_ptr());
             }
-            (*v).title = wlr_scene_buffer_create(tree, null_mut());
+            (*v).title = Some(TitleBar::new(tree));
         }
         (*v).tree = tree;
-        (*v).title_state = None;
     }
 }
 
@@ -233,34 +239,24 @@ fn output_scale(v: *mut View) -> f64 {
     }
 }
 
-/// Re-render the title bar if anything it shows changed. Windows on hidden
+/// Bring the title bar up to date if anything it shows changed. Windows on hidden
 /// workspaces wait until theirs is shown (`workspace_shown`).
 fn refresh_title(v: *mut View) {
     unsafe {
-        if (*v).title.is_null() || !(*v).mapped || !visible(v) {
-            return;
-        }
-        let (_, t) = extents(v);
-        if t == 0 {
+        if !(*v).mapped || !visible(v) || extents(v).1 == 0 {
             return;
         }
         let s = srv();
+        let Some(bar) = (*v).title.as_mut() else { return };
         let st = TitleState {
-            title: title(v).0,
+            title: title(v),
             width: (*v).shown.width,
             scale: output_scale(v),
             active: s.focused == v,
             maximized: (*v).mode == Mode::Max,
             hover: (*v).hover,
         };
-        if (*v).title_state.as_ref() == Some(&st) {
-            return;
-        }
-        let buf = deco::render(&st, &s.cfg.font, s.cfg.active_color);
-        wlr_scene_buffer_set_buffer((*v).title, buf);
-        wlr_buffer_drop(buf);
-        wlr_scene_buffer_set_dest_size((*v).title, st.width, TITLE_H);
-        (*v).title_state = Some(st);
+        bar.update(st, &s.cfg.font, s.cfg.active_color);
     }
 }
 
@@ -345,8 +341,10 @@ pub fn place(v: *mut View) {
             wlr_scene_node_set_position(&mut (**r).node, x, y);
             wlr_scene_rect_set_size(*r, rw, rh);
         }
-        wlr_scene_node_set_enabled(&mut (*(*v).title).node, t > 0);
-        wlr_scene_node_set_position(&mut (*(*v).title).node, 0, -t);
+        if let Some(bar) = &(*v).title {
+            wlr_scene_node_set_enabled(&mut (*bar.tree).node, t > 0);
+            wlr_scene_node_set_position(&mut (*bar.tree).node, 0, -t);
+        }
         refresh_title(v);
 
         let max = (*v).mode == Mode::Max;
@@ -666,13 +664,13 @@ pub fn frame_box(v: *mut View) -> wlr_box {
 
 /// The title, or the app id of a window without one.
 pub fn label(v: *mut View) -> String {
-    let (t, a) = title(v);
-    if t.is_empty() { a } else { t }
+    let t = title(v);
+    if t.is_empty() { app_id(v) } else { t }
 }
 
 /// The application's icon, `px` pixels large.
 pub fn icon(v: *mut View, px: i32) -> Option<Rc<deco::Icon>> {
-    srv().icons.get(title(v).1, px)
+    srv().icons.get(app_id(v), px)
 }
 
 pub fn is_unmanaged(v: *mut View) -> bool {
@@ -1046,9 +1044,8 @@ fn update_title(v: *mut View) {
         if (*v).foreign.is_null() {
             return;
         }
-        let (t, a) = title(v);
-        let t = CString::new(t).unwrap_or_default();
-        let a = CString::new(a).unwrap_or_default();
+        let t = CString::new(title(v)).unwrap_or_default();
+        let a = CString::new(app_id(v)).unwrap_or_default();
         wlr_foreign_toplevel_handle_v1_set_title((*v).foreign, t.as_ptr());
         wlr_foreign_toplevel_handle_v1_set_app_id((*v).foreign, a.as_ptr());
     }
@@ -1283,7 +1280,7 @@ fn new_x11_surface(x: *mut wlr_xwayland_surface) {
                 if !(*v).tree.is_null() {
                     wlr_scene_node_destroy(&mut (*(*v).tree).node);
                     (*v).tree = null_mut();
-                    (*v).title = null_mut();
+                    (*v).title = None;
                     (*v).border = [null_mut(); 4];
                 }
             });

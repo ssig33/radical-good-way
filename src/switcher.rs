@@ -69,6 +69,13 @@ fn visible(len: usize, selected: usize, max: usize) -> std::ops::Range<usize> {
     first..first + n
 }
 
+/// Icons arrived: show them if the list is up.
+pub fn redraw() {
+    if let Some(sw) = &srv().switcher {
+        draw(sw);
+    }
+}
+
 fn draw(sw: &Switcher) {
     let _t = perf::span("switcher.draw");
     let s = srv();
@@ -112,11 +119,13 @@ fn draw(sw: &Switcher) {
         wlr_scene_buffer_set_dest_size(sw.list, w, h);
         wlr_scene_node_set_position(&mut (*sw.list).node, x, y);
     }
+    s.icons.draw_wanted();
 }
 
 fn close() -> Option<Switcher> {
     let sw = srv().switcher.take()?;
     unsafe { wlr_scene_node_destroy(&mut (*sw.tree).node) };
+    deco::list_closed();
     Some(sw)
 }
 
