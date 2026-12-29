@@ -13,6 +13,7 @@ mod ffi {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 mod config;
+mod cursor;
 mod deco;
 mod fonts;
 mod icon;
@@ -31,7 +32,8 @@ use config::Config;
 use ffi::*;
 use listener::Listeners;
 use std::any::Any;
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, c_void};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 
 /// Stacking order of the scene, bottom to top.
@@ -70,7 +72,7 @@ pub struct Server {
     pub output_layout: *mut wlr_output_layout,
     pub trees: [*mut wlr_scene_tree; N_TREES],
     pub cursor: *mut wlr_cursor,
-    pub xcursor: *mut wlr_xcursor_manager,
+    pub cursor_theme: cursor::Theme,
     /// xcursor name currently shown; empty while a client sets the cursor.
     pub cursor_name: &'static str,
     pub grab: Option<view::Grab>,
@@ -103,6 +105,8 @@ pub struct Server {
     pub icons: icon::Cache,
     pub drag_icon: *mut wlr_scene_tree,
     pub keyboards: usize,
+    /// Keymap of the physical keyboards, compiled when the first one appears.
+    pub keymap: *mut xkb_keymap,
     /// Keys whose press went to clients.
     pub client_keys: Vec<u32>,
     pub workspaces: workspace::Workspaces,
@@ -150,10 +154,37 @@ pub fn spawn(cmd: &str) {
         });
     }
     match c.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
+        Ok(child) => reap(child),
         Err(e) => eprintln!("radical-good-way: cannot run {cmd}: {e}"),
+    }
+}
+
+/// Collect `child` when it exits, without keeping a thread waiting for it.
+fn reap(child: std::process::Child) {
+    struct Running {
+        child: std::process::Child,
+        source: *mut wl_event_source,
+        _pidfd: OwnedFd,
+    }
+    unsafe extern "C" fn exited(_: i32, _: u32, data: *mut c_void) -> i32 {
+        unsafe {
+            let mut r = Box::from_raw(data as *mut Running);
+            wl_event_source_remove(r.source);
+            let _ = r.child.wait();
+        }
+        0
+    }
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32;
+        if fd < 0 {
+            return;
+        }
+        let r = Box::into_raw(Box::new(Running {
+            child,
+            source: null_mut(),
+            _pidfd: OwnedFd::from_raw_fd(fd),
+        }));
+        (*r).source = wl_event_loop_add_fd(srv().event_loop, fd, WL_EVENT_READABLE, Some(exited), r as *mut c_void);
     }
 }
 
@@ -185,6 +216,11 @@ pub fn cstr(p: *const std::ffi::c_char) -> String {
 }
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == icon::DRAW_SVG) {
+        let ok = icon::draw_svgs(args, &mut std::io::stdout().lock()).is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     perf::init();
     let debug = std::env::var_os("RGW_DEBUG").is_some();
     unsafe {
@@ -238,12 +274,6 @@ unsafe fn run(cfg: Config) {
 
         let cursor = wlr_cursor_create();
         wlr_cursor_attach_output_layout(cursor, output_layout);
-        let theme = std::env::var("XCURSOR_THEME").ok().and_then(|t| CString::new(t).ok());
-        let size = std::env::var("XCURSOR_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(24);
-        let xcursor = wlr_xcursor_manager_create(theme.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), size);
 
         let seat = wlr_seat_create(display, c"seat0".as_ptr());
 
@@ -260,7 +290,7 @@ unsafe fn run(cfg: Config) {
             output_layout,
             trees,
             cursor,
-            xcursor,
+            cursor_theme: cursor::Theme::new(),
             cursor_name: "",
             grab: None,
             hovered: null_mut(),
@@ -283,6 +313,7 @@ unsafe fn run(cfg: Config) {
             icons: icon::Cache::new(),
             drag_icon: null_mut(),
             keyboards: 0,
+            keymap: null_mut(),
             client_keys: Vec::new(),
             workspaces: workspace::Workspaces::new(),
             cfg,
@@ -390,7 +421,6 @@ unsafe fn run(cfg: Config) {
             output::forget(o);
         }
         wlr_scene_node_destroy(&mut (*s.scene).tree.node);
-        wlr_xcursor_manager_destroy(s.xcursor);
         wlr_cursor_destroy(s.cursor);
         wlr_backend_destroy(s.backend);
         wl_display_destroy(display);
