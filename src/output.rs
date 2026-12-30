@@ -269,6 +269,14 @@ unsafe extern "C" fn due(o: *mut libc::c_void) -> i32 {
     0
 }
 
+unsafe extern "C" fn frame_done(o: *mut libc::c_void) {
+    let o = o as *mut Output;
+    // It may be gone by now.
+    if srv().outputs.contains(&o) {
+        unsafe { wlr_scene_output_send_frame_done((*o).scene_output, &mut crate::now()) };
+    }
+}
+
 fn new_output(wlr: *mut wlr_output) {
     let s = srv();
     unsafe {
@@ -317,6 +325,7 @@ fn new_output(wlr: *mut wlr_output) {
                 return;
             }
             let _t = perf::span("output.frame");
+            let resized = view::resize_for_frame(o);
             let mut now = crate::now();
             if let Some(ms) = (*o).pace.wait(nsec(&now)) {
                 (*o).waiting = true;
@@ -325,7 +334,13 @@ fn new_output(wlr: *mut wlr_output) {
                 composite(o);
                 now = crate::now();
             }
-            wlr_scene_output_send_frame_done((*o).scene_output, &mut now);
+            if resized {
+                // wlroots sends the new size when idle. It has to come first: a client
+                // may draw as soon as it is told that the frame is done.
+                wl_event_loop_add_idle(srv().event_loop, Some(frame_done), o as *mut _);
+            } else {
+                wlr_scene_output_send_frame_done((*o).scene_output, &mut now);
+            }
         });
         (*o).ls
             .add(&mut (*wlr).events.commit, |data| capture::committed(data as _));

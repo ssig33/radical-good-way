@@ -60,6 +60,9 @@ pub struct View {
     shown: wlr_box,
     /// Edges being dragged during an interactive resize.
     resize_edges: u32,
+    /// The last configure of a resize that ended. Until the client has answered
+    /// it, `geom` and `resize_edges` stay as they were.
+    settling: Option<u32>,
     minimized: bool,
     /// Mapped while there was no output: `geom` is chosen once there is one.
     unplaced: bool,
@@ -93,6 +96,7 @@ impl View {
             geom: wlr_box::default(),
             shown: wlr_box::default(),
             resize_edges: 0,
+            settling: None,
             minimized: false,
             unplaced: false,
             hover: None,
@@ -364,9 +368,18 @@ pub fn place(v: *mut View) {
                     Mode::Right => wlr_edges_WLR_EDGE_TOP | wlr_edges_WLR_EDGE_BOTTOM | wlr_edges_WLR_EDGE_RIGHT,
                     Mode::Normal => 0,
                 };
-                wlr_xdg_toplevel_set_tiled(tl, edges);
-                wlr_xdg_toplevel_set_maximized(tl, max);
-                wlr_xdg_toplevel_set_fullscreen(tl, (*v).mode == Mode::Full);
+                // Each of these sends a configure, and clients may draw again for every one.
+                let full = (*v).mode == Mode::Full;
+                let known = (*tl).scheduled;
+                if known.tiled != edges {
+                    wlr_xdg_toplevel_set_tiled(tl, edges);
+                }
+                if known.maximized != max {
+                    wlr_xdg_toplevel_set_maximized(tl, max);
+                }
+                if known.fullscreen != full {
+                    wlr_xdg_toplevel_set_fullscreen(tl, full);
+                }
             }
             Shell::X11(x) => {
                 if (*v).mode != Mode::Normal || (*x).x as i32 != c.x || (*x).y as i32 != c.y {
@@ -416,6 +429,9 @@ pub fn set_mode(v: *mut View, mode: Mode) {
 /// `set_mode` to another mode, leaving a grab on `v` going.
 fn change_mode(v: *mut View, mode: Mode) {
     unsafe {
+        // `geom` is what the resize asked for, which is what to return to.
+        (*v).settling = None;
+        (*v).resize_edges = 0;
         let old = (*v).mode;
         if mode == Mode::Full {
             (*v).restore = old;
@@ -830,6 +846,8 @@ pub struct Grab {
     armed: bool,
     /// The button whose release ends the grab; without one, any does.
     button: Option<u32>,
+    /// The pointer moved, but the client has not been asked for the new size yet.
+    due: bool,
 }
 
 pub fn start_grab(v: *mut View, edges: u32, button: Option<u32>) {
@@ -839,6 +857,7 @@ pub fn start_grab(v: *mut View, edges: u32, button: Option<u32>) {
             return;
         }
         end_grab();
+        settle(v);
         if edges != 0 {
             (*v).resize_edges = edges;
             (*v).geom = (*v).shown;
@@ -854,6 +873,7 @@ pub fn start_grab(v: *mut View, edges: u32, button: Option<u32>) {
             start: (*v).geom,
             armed: (*v).mode != Mode::Normal,
             button,
+            due: false,
         });
     }
 }
@@ -886,6 +906,35 @@ pub fn grab_motion() {
             place(v);
             return;
         }
+        g.due = true;
+        if output::is_on((*v).output) {
+            // One size per frame is all that can be seen: `resize_for_frame` asks for it.
+            wlr_output_schedule_frame((*(*v).output).wlr);
+        } else {
+            resize_to_pointer();
+        }
+    }
+}
+
+/// A frame of `o` begins. If the pointer has moved in a resize there, ask the
+/// client for the new size and return true.
+pub fn resize_for_frame(o: *mut output::Output) -> bool {
+    let grab = srv().grab.as_ref();
+    let due = grab.is_some_and(|g| g.due && unsafe { (*g.view).output } == o);
+    if due {
+        resize_to_pointer();
+    }
+    due
+}
+
+fn resize_to_pointer() {
+    let s = srv();
+    let Some(g) = s.grab.as_mut() else { return };
+    g.due = false;
+    let v = g.view;
+    unsafe {
+        let dx = ((*s.cursor).x - g.cx) as i32;
+        let dy = ((*s.cursor).y - g.cy) as i32;
         let (min_w, min_h) = min_size(v);
         let mut b = g.start;
         if g.edges & wlr_edges_WLR_EDGE_LEFT != 0 {
@@ -918,16 +967,27 @@ pub fn grab_ends_with(btn: u32) -> bool {
 
 pub fn end_grab() {
     let s = srv();
-    let Some(g) = s.grab.take() else { return };
-    let v = g.view;
     unsafe {
+        if s.grab.as_ref().is_some_and(|g| g.due && (*g.view).mapped) {
+            resize_to_pointer();
+        }
+        let Some(g) = s.grab.take() else { return };
         if g.edges != 0 {
-            if let Shell::Xdg(t) = (*v).shell {
-                wlr_xdg_toplevel_set_resizing(t, false);
+            match (*g.view).shell {
+                Shell::Xdg(t) => (*g.view).settling = Some(wlr_xdg_toplevel_set_resizing(t, false)),
+                Shell::X11(_) => settle(g.view),
             }
+        }
+    }
+}
+
+/// Forget the resize that ended last: the window is as large as it shows.
+fn settle(v: *mut View) {
+    unsafe {
+        (*v).settling = None;
+        if (*v).resize_edges != 0 {
             (*v).resize_edges = 0;
             (*v).geom = (*v).shown;
-            place(v);
         }
     }
 }
@@ -1048,6 +1108,7 @@ fn unmap(v: *mut View) {
     unsafe {
         (*v).mapped = false;
         end_grab_of(v);
+        settle(v);
         if (*v).unmanaged {
             if (*s.seat).keyboard_state.focused_surface == surface(v) {
                 refocus();
@@ -1181,6 +1242,11 @@ fn new_toplevel(t: *mut wlr_xdg_toplevel) {
                 let g = (*base).geometry;
                 if g.width != (*v).shown.width || g.height != (*v).shown.height {
                     place(v);
+                }
+                // Serials wrap around.
+                let answered = |n: u32| (*base).current.configure_serial.wrapping_sub(n) as i32 >= 0;
+                if (*v).settling.is_some_and(answered) {
+                    settle(v);
                 }
             }
         });
